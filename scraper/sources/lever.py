@@ -10,6 +10,7 @@ from scraper.api_client import DiscoveredPosting
 from scraper.politeness import Politeness
 from scraper.sources import WatchlistEntry, register
 from scraper.sources._date import parse_epoch_ms
+from scraper.sources._html import html_to_text
 from scraper.sources._match import title_matches
 
 log = logging.getLogger(__name__)
@@ -44,7 +45,7 @@ def iter_postings(entry: WatchlistEntry, http: httpx.Client, politeness: Politen
         location = cats.get("location") or ""
         description = post.get("descriptionPlain") or ""
         lists_text = "\n\n".join(
-            f"{item.get('text', '')}\n{item.get('content', '')}"
+            f"{item.get('text', '')}\n{html_to_text(item.get('content'))}"
             for item in (post.get("lists") or [])
         )
         additional = post.get("additionalPlain") or ""

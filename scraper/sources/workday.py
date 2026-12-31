@@ -34,7 +34,7 @@ log = logging.getLogger(__name__)
 
 _MAX_PAGES = 25
 _PAGE_SIZE = 20
-_POSTED_AGO_RE = re.compile(r"Posted\s+(\d+)\+?\s+Days?\s+Ago", re.IGNORECASE)
+_POSTED_AGO_RE = re.compile(r"Posted\s+(\d+)(\+?)\s+Days?\s+Ago", re.IGNORECASE)
 
 
 def _parse_posted_on(text: str | None) -> date | None:
@@ -47,7 +47,8 @@ def _parse_posted_on(text: str | None) -> date | None:
         return date.today() - timedelta(days=1)
     m = _POSTED_AGO_RE.search(text)
     if m:
-        return date.today() - timedelta(days=int(m.group(1)))
+        # "30+" means more than 30, so it must not land exactly on a 30-day cutoff.
+        return date.today() - timedelta(days=int(m.group(1)) + (1 if m.group(2) else 0))
     return None
 
 

@@ -42,9 +42,8 @@ def iter_postings(entry: WatchlistEntry, http: httpx.Client, politeness: Politen
         content_html = job.get("content") or ""
         location = (job.get("location") or {}).get("name") or ""
         raw_text = _compose_text(title, company_name, location, html_to_text(content_html))
-        # Greenhouse boards only expose updated_at; we use it as the best-available
-        # proxy for posted date (a board job rarely updates after first publish).
-        posted_at = parse_iso_date(job.get("updated_at"))
+        # updated_at also moves when a years-old job is edited, so it is only the fallback.
+        posted_at = parse_iso_date(job.get("first_published")) or parse_iso_date(job.get("updated_at"))
         yield DiscoveredPosting(
             company=company_name,
             title=title,

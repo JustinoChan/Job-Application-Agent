@@ -1,15 +1,15 @@
 ---
 name: job-apply-assist
-description: Help JustinoChan prepare truthful, tailored job applications using the local job-application-agent repo.
+description: Help the user prepare truthful, tailored job applications using the local job-application-agent repo.
 ---
 
-Use this skill when JustinoChan asks to apply to a job, tailor a resume, evaluate a job posting, or update the job tracker.
+Use this skill when the user asks to apply to a job, tailor a resume, evaluate a job posting, or update the job tracker.
 
 Repository:
-C:\Code Stuff\Job-Application-Agent
+The folder where this repo is cloned. Run every command below from there.
 
 Hard rules:
-- Never submit an application without JustinoChan explicitly saying: "Submit this application."
+- Never submit an application without the user explicitly saying: "Submit this application."
 - Never invent experience, employment, technologies, metrics, certifications, or education.
 - Use only the local YAML files as source-of-truth.
 - Always run the claim audit before showing a final resume.
@@ -35,14 +35,14 @@ Workflow:
    python -m src.main tailor "<job_id>"
    ```
 4. The `tailor` command automatically runs the claim audit.
-5. Show JustinoChan:
+5. Show the user:
    - fit score
    - resume changes (which projects selected, skill reordering)
    - missing requirements
    - audit result
    - tracker row
 6. Ask for approval before any browser filling.
-7. Do not submit unless JustinoChan explicitly approves.
+7. Do not submit unless the user explicitly approves.
 
 Alternative: run the full pipeline in one step:
 ```

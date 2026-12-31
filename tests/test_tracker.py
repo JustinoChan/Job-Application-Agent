@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import os
 import tempfile
-from datetime import date
+import threading
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,7 @@ import pytest
 from src.models import TrackerEntry, TrackerStatus
 from src.tracker import (
     add_entry,
+    archive_stale_discoveries,
     backup_tracker,
     ensure_tracker_exists,
     generate_job_id,
@@ -140,6 +143,70 @@ class TestTracker:
         assert "google" in jid
         assert "software-engineer" in jid
         assert len(jid) <= 60
+
+    def test_generate_job_id_keeps_long_titles_apart(self):
+        company = "Databricks"
+        title = "Senior Software Engineer, Distributed Data Systems Platform"
+        storage = generate_job_id(company, f"{title} - Storage")
+        query = generate_job_id(company, f"{title} - Query")
+        assert storage != query
+        assert len(storage) <= 60
+        assert len(query) <= 60
+
+    def test_archive_stale_counts_from_the_day_the_job_was_found(self, tmp_tracker):
+        today = date.today()
+        fresh = _make_entry("found-today")
+        fresh.date_added = today
+        fresh.posted_at = today - timedelta(days=10)
+        waiting = _make_entry("found-8-days-ago")
+        waiting.date_added = today - timedelta(days=8)
+        add_entry(tmp_tracker, fresh)
+        add_entry(tmp_tracker, waiting)
+
+        assert archive_stale_discoveries(tmp_tracker, max_age_days=7) == 1
+
+        assert get_entry(tmp_tracker, "found-today").status == TrackerStatus.FOUND
+        assert get_entry(tmp_tracker, "found-8-days-ago").status == TrackerStatus.ARCHIVED
+
+    @pytest.mark.skipif(os.name != "nt", reason="only Windows refuses to replace an open file")
+    def test_write_waits_for_a_program_that_has_the_file_open(self, tmp_tracker):
+        add_entry(tmp_tracker, _make_entry("job-a"))
+        reader = open(tmp_tracker, encoding="utf-8")
+        closing = threading.Timer(0.3, reader.close)
+        closing.start()
+        update_status(tmp_tracker, "job-a", TrackerStatus.SUBMITTED)
+        closing.join()
+        assert get_entry(tmp_tracker, "job-a").status == TrackerStatus.SUBMITTED
+
+    def test_failed_write_keeps_the_old_rows(self, tmp_tracker):
+        add_entry(tmp_tracker, _make_entry("job-a"))
+        add_entry(tmp_tracker, _make_entry("job-b"))
+        # One value too many, e.g. an unquoted comma typed in a text editor.
+        broken = tmp_tracker.read_text(encoding="utf-8").rstrip("\n") + ",extra\n"
+        tmp_tracker.write_text(broken, encoding="utf-8")
+
+        with pytest.raises(ValueError):
+            update_status(tmp_tracker, "job-a", TrackerStatus.PREPARED)
+
+        assert [e.job_id for e in list_entries(tmp_tracker)] == ["job-a", "job-b"]
+        assert [f.name for f in tmp_tracker.parent.iterdir() if f.suffix == ".tmp"] == []
+
+    def test_note_that_starts_with_a_board_name_stays_a_note(self, tmp_tracker):
+        add_entry(tmp_tracker, _make_entry())
+        note = "Greenhouse: applied with a referral"
+        update_status(tmp_tracker, "test-swe-20260506", TrackerStatus.SUBMITTED, notes=note)
+        entry = get_entry(tmp_tracker, "test-swe-20260506")
+        assert entry.notes == note
+        assert entry.source is None
+
+    @pytest.mark.parametrize("note", ["hn:22665398", "hn:22665398 "])
+    def test_legacy_source_in_notes_still_moves_to_source(self, tmp_tracker, note):
+        entry = _make_entry()
+        entry.notes = note
+        add_entry(tmp_tracker, entry)
+        migrated = get_entry(tmp_tracker, "test-swe-20260506")
+        assert migrated.source == "hn:22665398"
+        assert migrated.notes is None
 
     def test_migrates_feedback_columns(self, tmp_tracker):
         tmp_tracker.write_text(

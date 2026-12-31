@@ -4,6 +4,7 @@ import {
   browserApply,
   coverLetterHtmlUrl,
   coverLetterPdfUrl,
+  errorText,
   generateCoverLetter,
   getApplication,
   getAudit,
@@ -57,6 +58,7 @@ export default function JobDetail() {
   const [interviewStage, setInterviewStage] = useState("");
   const [sourceQuality, setSourceQuality] = useState("");
   const [error, setError] = useState("");
+  const [saveError, setSaveError] = useState("");
   const [coverLetterVersions, setCoverLetterVersions] = useState<number[]>([]);
   const [selectedCoverVersion, setSelectedCoverVersion] = useState<number | null>(null);
   const [coverAudit, setCoverAudit] = useState<AuditReportType | null>(null);
@@ -93,7 +95,7 @@ export default function JobDetail() {
           setAudit(null);
         }
       })
-      .catch((err) => setError(err.response?.data?.detail || err.message));
+      .catch((err) => setError(errorText(err)));
   }
 
   function refreshCoverLetters() {
@@ -109,15 +111,29 @@ export default function JobDetail() {
       .catch(() => setCoverLetterVersions([]));
   }
 
-  async function saveStatus(status: TrackerStatus) {
+  async function saveStatus(status?: TrackerStatus) {
     if (!entry) return;
-    const updated = await updateStatus(entry.job_id, status, notes, {
-      response_date: responseDate || null,
-      response_type: responseType || null,
-      interview_stage: interviewStage || null,
-      source_quality: sourceQuality ? Number(sourceQuality) : null,
-    });
-    setEntry(updated);
+    setSaveError("");
+    // Fields save on blur; leaving one unchanged must not move date_updated.
+    if (
+      (!status || status === entry.status) &&
+      notes === (entry.notes || "") &&
+      responseDate === (entry.response_date || "") &&
+      responseType === (entry.response_type || "") &&
+      interviewStage === (entry.interview_stage || "") &&
+      sourceQuality === String(entry.source_quality ?? "")
+    ) return;
+    try {
+      const updated = await updateStatus(entry.job_id, status, notes, {
+        response_date: responseDate || null,
+        response_type: responseType || null,
+        interview_stage: interviewStage || null,
+        source_quality: sourceQuality ? Number(sourceQuality) : null,
+      });
+      setEntry(updated);
+    } catch (err: any) {
+      setSaveError(`Not saved: ${errorText(err)}`);
+    }
   }
 
   async function handleGenerateCoverLetter() {
@@ -129,9 +145,7 @@ export default function JobDetail() {
       setCoverAudit(result.audit_report);
       refreshCoverLetters();
     } catch (err: any) {
-      const detail = err.response?.data?.detail;
-      const msg = typeof detail === "string" ? detail : detail?.message || err.message;
-      setCoverError(msg);
+      setCoverError(errorText(err));
     } finally {
       setGenerating(false);
     }
@@ -150,9 +164,7 @@ export default function JobDetail() {
       loadEntry();
       setTab("resume");
     } catch (err: any) {
-      const detail = err.response?.data?.detail;
-      const msg = typeof detail === "string" ? detail : detail?.message || err.message;
-      setTailorError(msg);
+      setTailorError(errorText(err));
     } finally {
       setTailoring(false);
     }
@@ -167,9 +179,7 @@ export default function JobDetail() {
         setApplyError(result.error);
       }
     } catch (err: any) {
-      const detail = err.response?.data?.detail;
-      const msg = typeof detail === "string" ? detail : detail?.message || err.message;
-      setApplyError(msg);
+      setApplyError(errorText(err));
     } finally {
       setApplying(false);
     }
@@ -207,33 +217,36 @@ export default function JobDetail() {
         </div>
         <StatusBadge status={entry.status} />
       </div>
+      {saveError && <div className="error-banner">{saveError}</div>}
       <section className="form-panel">
         <div className="two-col">
           <div>
-            <label>Status</label>
-            <select value={entry.status} onChange={(event) => saveStatus(event.target.value as TrackerStatus)}>
+            <label htmlFor="job-status">Status</label>
+            <select id="job-status" value={entry.status} onChange={(event) => saveStatus(event.target.value as TrackerStatus)}>
               {statuses.map((status) => <option key={status} value={status}>{status}</option>)}
             </select>
           </div>
           <div>
-            <label>Notes</label>
-            <input value={notes} onChange={(event) => setNotes(event.target.value)} onBlur={() => saveStatus(entry.status)} />
+            <label htmlFor="job-notes">Notes</label>
+            <input id="job-notes" value={notes} onChange={(event) => setNotes(event.target.value)} onBlur={() => saveStatus()} />
           </div>
           <div>
-            <label>Response date</label>
+            <label htmlFor="job-response-date">Response date</label>
             <input
+              id="job-response-date"
               type="date"
               value={responseDate}
               onChange={(event) => setResponseDate(event.target.value)}
-              onBlur={() => saveStatus(entry.status)}
+              onBlur={() => saveStatus()}
             />
           </div>
           <div>
-            <label>Response type</label>
+            <label htmlFor="job-response-type">Response type</label>
             <select
+              id="job-response-type"
               value={responseType}
               onChange={(event) => setResponseType(event.target.value)}
-              onBlur={() => saveStatus(entry.status)}
+              onBlur={() => saveStatus()}
             >
               <option value="">None yet</option>
               <option value="recruiter_screen">Recruiter screen</option>
@@ -246,20 +259,22 @@ export default function JobDetail() {
             </select>
           </div>
           <div>
-            <label>Interview stage</label>
+            <label htmlFor="job-interview-stage">Interview stage</label>
             <input
+              id="job-interview-stage"
               value={interviewStage}
               onChange={(event) => setInterviewStage(event.target.value)}
-              onBlur={() => saveStatus(entry.status)}
+              onBlur={() => saveStatus()}
               placeholder="e.g. recruiter, technical, final"
             />
           </div>
           <div>
-            <label>Source quality</label>
+            <label htmlFor="job-source-quality">Source quality</label>
             <select
+              id="job-source-quality"
               value={sourceQuality}
               onChange={(event) => setSourceQuality(event.target.value)}
-              onBlur={() => saveStatus(entry.status)}
+              onBlur={() => saveStatus()}
             >
               <option value="">Unrated</option>
               <option value="1">1 - poor</option>

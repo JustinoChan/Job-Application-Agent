@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from functools import lru_cache
 
 from src.models import ApplicationRules, JobPosting, JobRequirement, MasterProfile, Project
 
@@ -416,13 +417,18 @@ def _split_sections(text: str) -> dict[str, str]:
     return result
 
 
+# Bullets ("- "), list numbers ("1. ") and lines that hold nothing but a mark.
+# "5+ years", "401(k)" and ".NET" start with real text and must stay whole.
+_LINE_MARK_RE = re.compile(r"^(?:[\-\*•+]+\s*|\d*[.)\]]+(?:\s+|$)|\d+$)")
+
+
 def _extract_bullet_lines(text: str) -> list[str]:
     lines: list[str] = []
     for line in text.splitlines():
         stripped = line.strip()
         if not stripped:
             continue
-        cleaned = re.sub(r"^[\-\*•\d+\.)\]]+\s*", "", stripped)
+        cleaned = _LINE_MARK_RE.sub("", stripped)
         if cleaned:
             lines.append(cleaned)
     return lines
@@ -444,6 +450,12 @@ def _extract_requirements(
             is_required=is_required,
         ))
     return requirements
+
+
+# There are more skill terms than Python's own regex cache holds (512).
+@lru_cache(maxsize=None)
+def _term_re(term: str) -> re.Pattern:
+    return re.compile(r"(?<![a-zA-Z])" + re.escape(term) + r"(?![a-zA-Z])", re.IGNORECASE)
 
 
 def _extract_keywords_from_line(
@@ -471,8 +483,7 @@ def _extract_keywords_from_line(
     for term, canonical in all_terms:
         if canonical in seen:
             continue
-        escaped = re.escape(term)
-        if re.search(r"(?<![a-zA-Z])" + escaped + r"(?![a-zA-Z])", line_lower, re.IGNORECASE):
+        if _term_re(term).search(line_lower):
             matched.append(canonical)
             seen.add(canonical)
 
@@ -529,14 +540,36 @@ def _detect_experience_level(text: str, title: str) -> str | None:
     return None
 
 
+_LOCATION_PATTERNS: list[re.Pattern] = [
+    # "Location: Berlin", "**Location**: Berlin", "Location(s) - Berlin", "Location (hybrid): Berlin"
+    re.compile(
+        r"\blocations?(?:\s*\([^)\n]*\))?(?:\**\s*:\s*(?:\*+\s+)?|[ \t]+[|–—-][ \t]+)(\S.*)", re.IGNORECASE
+    ),
+    # "Location" as a heading, with a name or address (no a-z first letter) or "remote ..." after it or on the next line
+    re.compile(
+        r"^[^\w\n]*(?:\w+[ \t]+)?location\s+(?:[-•*]\s*)?"
+        r"((?:(?-i:[^\W_a-z])|(?:fully[ \t]+)?(?:remote|hybrid|on[\s\-]?site)\b).*)",
+        re.IGNORECASE | re.MULTILINE,
+    ),
+    # "Based in: Berlin", "This role is based in St. Louis, MO. We ..." up to the end of the sentence
+    re.compile(
+        r"\b(?:based|located)\s+in(?:\s*:[\s*]*|\s+)(\S.*?)(?=(?<!\b(?-i:St|Ft|Mt))\.\s+(?-i:[A-Z])|\.?\s*$)",
+        re.IGNORECASE | re.MULTILINE,
+    ),
+    # "Workplace & Location" as a heading, with a name on the next line. Last, because
+    # an ordinary sentence can also end in "location".
+    re.compile(
+        r"^[^\w\n]*(?:[\w&/]+[ \t]+){2,3}location[ \t]*\n\s*(?:[-•*]\s*)?((?-i:[^\W\d_a-z]).*)",
+        re.IGNORECASE | re.MULTILINE,
+    ),
+]
+
+
 def _extract_location(text: str) -> str | None:
-    loc = re.search(
-        r"(?:location|based\s+in|located\s+in|office\s+location|work\s+location)\s*:?\s*(.+?)(?:\n|$)",
-        text,
-        re.IGNORECASE,
-    )
-    if loc:
-        return loc.group(1).strip()
+    for pattern in _LOCATION_PATTERNS:
+        loc = pattern.search(text)
+        if loc:
+            return loc.group(1).strip()
 
     city_state = re.search(
         r"\b([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?,\s*[A-Z]{2})\b",

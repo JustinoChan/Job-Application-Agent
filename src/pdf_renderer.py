@@ -11,7 +11,7 @@ from src.models import CoverLetter, MasterProfile, TailoredResume
 
 
 def render_html(tailored: TailoredResume, profile: MasterProfile) -> str:
-    env = Environment(loader=FileSystemLoader(str(config.TEMPLATES_DIR)))
+    env = Environment(loader=FileSystemLoader(str(config.TEMPLATES_DIR)), autoescape=True)
     template = env.get_template("resume_template.html")
     context = {
         "name": profile.name,
@@ -57,7 +57,8 @@ def save_html(html: str, job_id: str, version: int) -> Path:
 
 
 def render_cover_letter_html(letter: CoverLetter, profile: MasterProfile) -> str:
-    env = Environment(loader=FileSystemLoader(str(config.TEMPLATES_DIR)))
+    # Company and title come from scraped postings, so they must not reach Chromium as HTML.
+    env = Environment(loader=FileSystemLoader(str(config.TEMPLATES_DIR)), autoescape=True)
     template = env.get_template("cover_letter_template.html")
     context = {
         "name": profile.name,

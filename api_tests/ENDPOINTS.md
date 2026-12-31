@@ -8,7 +8,7 @@ e.g. router `/applications` route `/` ->  real path `/api/applications/`
 Auth: every route under `/api` is behind `Depends(verify_request)`.
   - Send `Authorization: Bearer <API_TOKEN>` (or `?token=<API_TOKEN>` for GETs).
   - Missing/invalid token -> 401  `{"detail": "Unauthorized"}`.
-  - `/health` is the only public (no-auth) route.
+  - Public (no-auth) routes: `/health` and FastAPI's generated docs.
 
 Legend:  ✅ read-only & safe to test live | ⚠️ writes data | 🚫 destructive (never test live)
 
@@ -19,6 +19,7 @@ Legend:  ✅ read-only & safe to test live | ⚠️ writes data | 🚫 destructi
 | Method | Path      | Returns                | Notes |
 |--------|-----------|------------------------|-------|
 | GET    | `/health` | `{"status": "ok"}`     | ✅ liveness check |
+| GET    | `/docs`, `/redoc`, `/openapi.json` | generated API docs | ✅ |
 
 ---
 
@@ -52,16 +53,16 @@ Legend:  ✅ read-only & safe to test live | ⚠️ writes data | 🚫 destructi
 | GET    | `/api/applications/{job_id}/cover-letter/{version}/pdf`   | ✅ cover letter PDF |
 | GET    | `/api/applications/{job_id}/cover-letter/{version}/audit` | ✅ cover letter audit JSON |
 
-### Writes (⚠️ do NOT run against live)
+### Writes (⚠️ do NOT run against live; only `/preview` is safe)
 
 | Method | Path                                       | Notes |
 |--------|--------------------------------------------|-------|
-| POST   | `/api/applications/discover`               | ⚠️ ingest posting; idempotent on job_id; returns status exists/skipped/saved |
-| POST   | `/api/applications/scrape`                 | ⚠️ fetch + LLM-extract a posting from a URL |
-| POST   | `/api/applications/preview`                | ⚠️ full tailor+audit preview (heavy/LLM) |
+| POST   | `/api/applications/discover`               | ⚠️ ingest posting; idempotent per posting (same company, title, URL and source, any day); returns status exists/skipped/saved |
+| POST   | `/api/applications/scrape`                 | ⚠️ fetch a posting from a URL; an LLM extracts the text only if a provider is set |
+| POST   | `/api/applications/preview`                | ✅ full tailor+audit preview (no LLM call, saves nothing) |
 | POST   | `/api/applications/confirm`                | ⚠️ tailor + persist (422 on audit fail) |
 | POST   | `/api/applications/rescore`                | ⚠️ re-score every tracked job |
-| POST   | `/api/applications/archive-stale`          | ⚠️ archive old found entries (query: max_age_days) |
+| POST   | `/api/applications/archive-stale`          | ⚠️ archive old found entries (query: max_age_days, 0 to 3650) |
 | POST   | `/api/applications/bulk-archive`           | ⚠️ archive many by job_ids |
 | PUT    | `/api/applications/{job_id}/star`          | ⚠️ toggle starred |
 | PUT    | `/api/applications/{job_id}/status`        | ⚠️ update status/notes/etc. |
@@ -85,7 +86,7 @@ Legend:  ✅ read-only & safe to test live | ⚠️ writes data | 🚫 destructi
 | Code | When |
 |------|------|
 | 200  | successful GET / update |
-| 201  | (jsonplaceholder POST practice — not used by this API's discover) |
+| 400  | `/scrape` could not fetch or read the page; a resume or cover-letter version is missing, or its audit fails (`/html` and `/pdf` routes; cover-letter `/html` runs no audit, and a resume file that already exists is returned without a new audit) |
 | 401  | missing or invalid token |
 | 404  | job_id / resource not found |
 | 422  | request validation failed (e.g. search `q` too short, audit failure detail) |
@@ -103,5 +104,3 @@ Legend:  ✅ read-only & safe to test live | ⚠️ writes data | 🚫 destructi
 - `GET /api/applications/search?q=a`         -> 422 (too short)
 - `GET /api/applications/search?q=ab`        -> 200
 - `GET /api/dashboard/stats`                 -> 200
-</content>
-</invoke>

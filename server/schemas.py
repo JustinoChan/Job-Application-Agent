@@ -79,7 +79,7 @@ class ConfirmResponse(BaseModel):
 
 
 class StatusUpdateRequest(BaseModel):
-    status: TrackerStatus
+    status: TrackerStatus | None = None  # left out: the status stays as it is
     notes: str | None = None
     response_date: date | None = None
     response_type: str | None = None

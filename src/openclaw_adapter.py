@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shutil
 import subprocess
 
 
@@ -21,7 +22,9 @@ DEFAULT_OPENCLAW_TIMEOUT = 60.0
 
 
 def get_openclaw_command() -> str:
-    return os.getenv("OPENCLAW_COMMAND", DEFAULT_OPENCLAW_COMMAND)
+    command = os.getenv("OPENCLAW_COMMAND", DEFAULT_OPENCLAW_COMMAND)
+    # On Windows, subprocess does not find npm's openclaw.cmd by its bare name; which() does.
+    return shutil.which(command) or command
 
 
 def get_openclaw_model() -> str:
@@ -50,6 +53,9 @@ def _resolve_base_argv(command: str) -> list[str]:
     "'gh_jid' is not recognized as an internal or external command". Invoking
     node + the entry script directly hands argv straight to node (standard C
     runtime parsing) so the prompt survives intact.
+
+    Any other `.cmd` or `.bat` file is refused: the prompt contains text from
+    the job posting, and cmd.exe would run whatever follows an `&` in it.
     """
     if os.name == "nt" and command.lower().endswith((".cmd", ".bat")):
         shim_dir = os.path.dirname(os.path.abspath(command))
@@ -59,6 +65,7 @@ def _resolve_base_argv(command: str) -> list[str]:
             if not os.path.exists(node):
                 node = "node"
             return [node, entry]
+        raise OpenClawError(f"{command} is not an npm install. On Windows, install OpenClaw with npm.")
     return [command]
 
 
@@ -66,7 +73,7 @@ def is_openclaw_available() -> tuple[bool, str]:
     command = get_openclaw_command()
     try:
         result = subprocess.run(
-            [command, "--version"],
+            [*_resolve_base_argv(command), "--version"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -79,7 +86,7 @@ def is_openclaw_available() -> tuple[bool, str]:
         return False, "openclaw command not found"
     except subprocess.TimeoutExpired:
         return False, "openclaw --version timed out"
-    except OSError as exc:
+    except (OSError, OpenClawError) as exc:
         return False, str(exc)
 
 

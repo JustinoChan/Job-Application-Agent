@@ -76,12 +76,20 @@ def confirm_application(
     company: str | None = None,
     title: str | None = None,
     url: str | None = None,
+    job_id: str | None = None,
 ) -> ConfirmResult:
-    """Run, audit, persist, and track an application using the reviewed input text."""
+    """Run, audit, persist, and track an application using the reviewed input text.
+
+    Pass job_id to work on an existing tracker entry; without it the entry with
+    the same company, role and URL is used, or a new ID is generated.
+    """
     result = preview_application(raw_text, profile, projects, rules, resume_config, company, title)
     if result.report.overall_verdict == AuditVerdict.FAIL:
         raise PipelineAuditError(result)
 
+    result.job_id = job_id or tracker.job_id_for_manual_save(
+        config.TRACKER_PATH, result.job.company, result.job.title, url,
+    )
     with version_lock(result.job_id):
         config.ensure_directories()
         raw_path = config.JOBS_RAW_DIR / f"{result.job_id}.txt"
@@ -101,6 +109,8 @@ def confirm_application(
                 audit_verdict=result.report.overall_verdict.value,
                 latest_resume_version=version,
                 fit_score=result.fit.overall_score,
+                # Saving an archived job brings it back to the dashboard list.
+                only_from=(TrackerStatus.FOUND, TrackerStatus.ARCHIVED),
             )
         else:
             entry = TrackerEntry(
@@ -108,6 +118,7 @@ def confirm_application(
                 date_added=date.today(),
                 company=result.job.company,
                 role=result.job.title,
+                location=result.job.location,
                 url=url,
                 status=TrackerStatus.PREPARED,
                 fit_score=result.fit.overall_score,
@@ -227,7 +238,7 @@ async def generate_cover_letter_for_job(
             tracker.update_status(
                 config.TRACKER_PATH,
                 job_id,
-                entry.status,
+                None,
                 cover_letter_path=str(md_path),
             )
 
@@ -273,6 +284,7 @@ async def render_cover_letter_pdf_for_version(
     profile: MasterProfile,
     projects: list[Project],
     rules: ApplicationRules,
+    allow_warn: bool = True,
 ) -> Path:
     paths = config.cover_letter_version_paths(job_id, version)
     letter = load_cover_letter(job_id, version)
@@ -282,6 +294,8 @@ async def render_cover_letter_pdf_for_version(
     report = cover_letter_mod.audit_cover_letter(letter, profile, projects, rules, job)
     if report.overall_verdict == AuditVerdict.FAIL:
         cover_letter_mod.save_cover_letter_audit(report, job_id, version)
+        raise CoverLetterAuditError(letter, report)
+    if report.overall_verdict == AuditVerdict.WARN and not allow_warn:
         raise CoverLetterAuditError(letter, report)
 
     html_path = render_cover_letter_html_for_version(job_id, version, profile, projects, rules)

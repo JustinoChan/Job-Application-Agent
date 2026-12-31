@@ -24,10 +24,10 @@ def score_fit(
     synonym_map = _build_reverse_synonym_map(rules)
 
     skill_matches, missing_required = _score_skills(
-        job.requirements, candidate_skills, synonym_map, source_label="required"
+        job.requirements, candidate_skills, synonym_map, profile, source_label="required"
     )
     nice_matches, missing_nice = _score_skills(
-        job.nice_to_haves, candidate_skills, synonym_map, source_label="nice-to-have"
+        job.nice_to_haves, candidate_skills, synonym_map, profile, source_label="nice-to-have"
     )
 
     skill_match_rate = (
@@ -105,6 +105,7 @@ def _score_skills(
     requirements: list,
     candidate_skills: dict[str, str],
     synonym_map: dict[str, str],
+    profile: MasterProfile,
     source_label: str,
 ) -> tuple[list[SkillMatch], list[str]]:
     matches: list[SkillMatch] = []
@@ -112,13 +113,22 @@ def _score_skills(
     seen: set[str] = set()
 
     for req in requirements:
-        education_source = _education_match(req.text)
-        if education_source:
-            label = "Bachelor's degree"
+        degree_level = _required_degree(req.text)
+        if degree_level:
+            label = _DEGREE_LABELS[degree_level]
             if label not in seen:
                 seen.add(label)
-                matches.append(SkillMatch(skill=label, matched=True, source=education_source))
-            continue
+                matched = _profile_degree(profile) >= degree_level
+                matches.append(SkillMatch(skill=label, matched=matched, source="profile education" if matched else ""))
+                if not matched:
+                    missing.append(label)
+            # The skills on the same line count too; "or related field" does not make them optional.
+            req = req.model_copy(update={
+                "text": _RELATED_FIELD.sub("", req.text),
+                "keywords": [kw for kw in req.keywords if kw.lower() not in _STUDY_WORDS],
+            })
+            if not req.keywords:
+                continue
 
         if _is_admin_requirement(req.text):
             continue
@@ -180,25 +190,22 @@ def _find_candidate_source(
     candidate_skills: dict[str, str],
     synonym_map: dict[str, str],
 ) -> str | None:
-    variants = {normalized}
-    if normalized.endswith("s"):
-        variants.add(normalized[:-1])
-    else:
-        variants.add(f"{normalized}s")
+    variants = _plural_variants(normalized)
 
     source = next((candidate_skills[v] for v in variants if v in candidate_skills), None)
     if source:
         return source
     for candidate_key, candidate_source in candidate_skills.items():
         canon_candidate = synonym_map.get(candidate_key, candidate_key)
-        candidate_variants = {canon_candidate}
-        if canon_candidate.endswith("s"):
-            candidate_variants.add(canon_candidate[:-1])
-        else:
-            candidate_variants.add(f"{canon_candidate}s")
-        if variants & candidate_variants:
+        if variants & _plural_variants(canon_candidate):
             return candidate_source
     return None
+
+
+def _plural_variants(term: str) -> set[str]:
+    if len(term) <= 3:
+        return {term}  # "C" and "CSS" would otherwise meet at "cs"
+    return {term, term[:-1] if term.endswith("s") else f"{term}s"}
 
 
 def _is_any_of_requirement(text: str) -> bool:
@@ -367,11 +374,48 @@ def _is_soft_requirement(text: str) -> bool:
     return bool(_SOFT_REQUIREMENT_PATTERNS.search(text))
 
 
-def _education_match(text: str) -> str | None:
-    lower = text.lower()
-    if "bachelor" in lower or "degree" in lower:
-        return "profile education"
-    return None
+# In a posting "MS" can be Microsoft and "MA" a state, so there the short forms need a word that makes them a degree.
+_DEGREE_LABELS = {1: "Associate degree", 2: "Bachelor's degree", 3: "Master's degree", 4: "Doctorate"}
+_POSTING_LEVELS = {
+    1: r"\bassociate['’]s\b|\bassociates?(?=\s+(?:degree|of)\b|\s*(?:/|or)\s*bach)"
+       r"|\ba\.?(?:a\.?)?[as]\b(?=\.?\s+degree|\.?\s*/\s*b\.?[as]\b)|\b(?:2|two)[\s-]years?\s+degree",
+    2: r"\bbachelor|\bundergrad(?:uate)?\b|\bb\.?(?:sc?|eng|tech)\b|\bb\.a\b|\bba(?=\s+in\b|\s*(?:/|or)\s*m)",
+    3: r"(?<!scrum )\bmaster(?:['’]?s\b|\s+(?:degree|of)\b)|\bm\.?(?:sc|eng|tech|b\.?a)\b|\bm\.[as]\b"
+       r"|\bm[as](?=\s+degree|\s*(?:/|,|or)\s*ph)|\bms(?=\s+in\b)"
+       r"|\b(?:(?:post)?graduate|advanced(?:\s+\w+)?)\s+degree",
+    4: r"\bph\.?\s?ds?\b|\bdoctora|\bdoctor\s+of\b",
+}
+_PROFILE_LEVELS = {
+    4: r"\bph\.?\s?d|\bdoctor",
+    3: r"\bmasters?\b|\bm\.?\s?(?:sc?|a|eng|tech|b\.?a)\b",
+    1: r"^\s*(?:associate|a\.?(?:a\.?)?[as]\b)",
+}
+# Keywords that name a field of study (or "equivalent training") on a degree line, not a skill.
+_STUDY_WORDS = {
+    "data science", "data engineering", "machine learning", "computer vision", "statistics",
+    "networking", "network engineering", "security", "training",
+}
+_RELATED_FIELD = re.compile(
+    r"\bor (?:related|similar)(?: \w+){0,3} (?:field|discipline|major|degree|area|subject)s?\b", re.IGNORECASE
+)
+
+
+def _required_degree(text: str) -> int:
+    """Lowest degree level the line accepts (0: it asks for none). A bare "degree" accepts a bachelor's."""
+    found = {
+        level: m.start() for level, pattern in _POSTING_LEVELS.items() if (m := re.search(pattern, text, re.IGNORECASE))
+    }
+    if re.search(r"\bdegree(?!s?\s+of\b)", text[:min(found.values(), default=None)], re.IGNORECASE):
+        found[2] = 0
+    return min(found, default=0)
+
+
+def _profile_degree(profile: MasterProfile) -> int:
+    """Highest degree level in the profile. Wording we do not know counts as a bachelor's, so that it fails nobody."""
+    return max((
+        next((level for level, pattern in _PROFILE_LEVELS.items() if re.search(pattern, edu.degree, re.IGNORECASE)), 2)
+        for edu in profile.education
+    ), default=0)
 
 
 def _score_projects(

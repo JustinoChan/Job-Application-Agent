@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { confirmApplication, getOpenClawStatus, previewApplication, scrapeJob } from "../api/client";
+import { confirmApplication, errorText, getOpenClawStatus, previewApplication, scrapeJob } from "../api/client";
 import type { OpenClawStatus, PreviewResponse } from "../api/types";
 import AuditReport from "../components/AuditReport";
 import ConfirmDialog from "../components/ConfirmDialog";
@@ -18,6 +18,9 @@ export default function AddApplication() {
   const [error, setError] = useState("");
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [openclawStatus, setOpenclawStatus] = useState<OpenClawStatus | null>(null);
+  const currentUrl = useRef("");
+  const fetchedUrl = useRef("");
+  const inputVersion = useRef(0);
 
   useEffect(() => {
     getOpenClawStatus()
@@ -25,17 +28,34 @@ export default function AddApplication() {
       .catch(() => setOpenclawStatus({ available: false, reason: "Could not reach server" }));
   }, []);
 
+  // A preview is only valid for the exact input it was made from.
+  useEffect(() => {
+    currentUrl.current = url;
+    inputVersion.current += 1;
+    setPreview(null);
+    setConfirmOpen(false);
+  }, [rawText, company, title, url]);
+
   async function fetchUrl(provider?: string) {
     const label = provider === "openclaw" ? "Fetching with OpenClaw" : "Fetching job posting";
     setLoading(label);
     setError("");
     try {
       const result = await scrapeJob(url, provider);
+      // The field holds another URL by now: this text does not belong to it.
+      if (currentUrl.current !== url) return;
+      if (fetchedUrl.current && fetchedUrl.current !== url) {
+        // Another posting: do not carry over the previous company and role.
+        setCompany("");
+        setTitle("");
+      }
+      fetchedUrl.current = url;
       setRawText(result.raw_text);
       if (result.suggested_company) setCompany(result.suggested_company);
       if (result.suggested_title) setTitle(result.suggested_title);
     } catch (err: any) {
-      const msg = err.response?.data?.detail || err.message;
+      if (currentUrl.current !== url) return;
+      const msg = errorText(err);
       if (provider === "openclaw") {
         setError(`OpenClaw extraction failed: ${msg}. You can continue with normal extraction or paste the job text manually.`);
       } else {
@@ -47,6 +67,7 @@ export default function AddApplication() {
   }
 
   async function runPreview() {
+    const version = inputVersion.current;
     setLoading("Preparing preview");
     setError("");
     try {
@@ -56,15 +77,16 @@ export default function AddApplication() {
         title: title || undefined,
         url: url || undefined
       });
-      setPreview(result);
+      if (version === inputVersion.current) setPreview(result);
     } catch (err: any) {
-      setError(err.response?.data?.detail || err.message);
+      setError(errorText(err));
     } finally {
       setLoading("");
     }
   }
 
   async function saveToTracker() {
+    if (loading) return;
     setLoading("Saving application");
     setError("");
     try {
@@ -76,7 +98,7 @@ export default function AddApplication() {
       });
       navigate(`/job/${result.job_id}`);
     } catch (err: any) {
-      setError(err.response?.data?.detail?.message || err.response?.data?.detail || err.message);
+      setError(errorText(err));
     } finally {
       setLoading("");
       setConfirmOpen(false);
@@ -93,9 +115,9 @@ export default function AddApplication() {
       {loading && <div className="loading-banner">{loading}...</div>}
 
       <section className="form-panel">
-        <label>Job URL</label>
+        <label htmlFor="add-url">Job URL</label>
         <div className="inline-row">
-          <input value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://company.com/jobs/..." />
+          <input id="add-url" value={url} onChange={(event) => setUrl(event.target.value)} placeholder="https://company.com/jobs/..." />
           <button onClick={() => fetchUrl()} disabled={!url || Boolean(loading)}>Fetch</button>
           <button
             onClick={() => fetchUrl("openclaw")}
@@ -107,16 +129,16 @@ export default function AddApplication() {
         </div>
         <div className="two-col">
           <div>
-            <label>Company</label>
-            <input value={company} onChange={(event) => setCompany(event.target.value)} />
+            <label htmlFor="add-company">Company</label>
+            <input id="add-company" value={company} onChange={(event) => setCompany(event.target.value)} />
           </div>
           <div>
-            <label>Role</label>
-            <input value={title} onChange={(event) => setTitle(event.target.value)} />
+            <label htmlFor="add-role">Role</label>
+            <input id="add-role" value={title} onChange={(event) => setTitle(event.target.value)} />
           </div>
         </div>
-        <label>Reviewed Job Text</label>
-        <textarea value={rawText} onChange={(event) => setRawText(event.target.value)} rows={14} />
+        <label htmlFor="add-text">Reviewed Job Text</label>
+        <textarea id="add-text" value={rawText} onChange={(event) => setRawText(event.target.value)} rows={14} />
         <div className="actions-row">
           <button onClick={runPreview} disabled={!rawText || Boolean(loading)}>Preview</button>
         </div>

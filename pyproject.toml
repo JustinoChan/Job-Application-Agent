@@ -3,7 +3,8 @@ name = "job-application-agent"
 version = "0.5.0"
 description = "CLI tool that tailors resumes to job descriptions using truthful source data"
 requires-python = ">=3.11"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{name = "JustinoChan"}]
 
 dependencies = [
@@ -26,11 +27,17 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0",
+    "pytest-asyncio>=1.0",
+    "requests>=2.31",
 ]
 
 [project.scripts]
 job-agent = "src.main:app"
 
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
+
+# "src" is itself the package here, so setuptools must not treat it as a src-layout root
+[tool.setuptools.packages.find]
+include = ["src*", "server*"]

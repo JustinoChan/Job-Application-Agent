@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import dotenv
 import pytest
+
+dotenv.load_dotenv = lambda *args, **kwargs: False  # the tests must not depend on your .env
 
 from src.models import (
     ApplicationRules,

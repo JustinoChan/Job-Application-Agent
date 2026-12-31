@@ -229,8 +229,8 @@ async def _extract_with_anthropic(text: str) -> str:
 
     client = AsyncAnthropic(api_key=os.getenv("ANTHROPIC_API_KEY"))
     response = await client.messages.create(
-        model=os.getenv("ANTHROPIC_JOB_EXTRACT_MODEL", "claude-3-5-sonnet-latest"),
-        max_tokens=4000,
+        model=os.getenv("ANTHROPIC_JOB_EXTRACT_MODEL", "claude-sonnet-5-6"),
+        max_tokens=16000,  # current models think first, and that counts toward the limit
         messages=[{"role": "user", "content": _extraction_prompt(text)}],
     )
     return "\n".join(

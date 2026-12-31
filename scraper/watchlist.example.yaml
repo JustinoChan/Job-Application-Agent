@@ -23,11 +23,12 @@
 #   add them later.
 #
 # Note on freshness:
-#   The scraper drops postings older than MAX_POSTING_AGE_DAYS (default 30) via
-#   each board's posted/updated timestamp. Boards with hundreds of jobs (e.g.
+#   The scraper drops postings older than MAX_POSTING_AGE_DAYS (default 30),
+#   counted from the day a job was first posted; the board's last-updated date
+#   is used only when that day is missing. Boards with hundreds of jobs (e.g.
 #   Databricks, Stripe) often have many older ones that simply won't enter the
 #   tracker — that's intentional, and means a 4-hour run usually surfaces just
-#   the last cycle's new/updated postings per company.
+#   the last cycle's new postings per company.
 
 defaults:
   match_titles:

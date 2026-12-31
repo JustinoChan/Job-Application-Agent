@@ -4,7 +4,7 @@ import json
 import os
 from datetime import date
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse
 
 import re
@@ -44,7 +44,15 @@ import logging as _logging
 
 _log = _logging.getLogger(__name__)
 
-router = APIRouter(prefix="/applications", tags=["applications"])
+
+def _check_job_id(request: Request) -> None:
+    """Job IDs become file paths, and on Windows a backslash in one would leave the folder."""
+    job_id = request.path_params.get("job_id")
+    if job_id is not None and not re.fullmatch(r"[\w-]+", job_id):
+        raise HTTPException(status_code=404, detail="Application not found.")
+
+
+router = APIRouter(prefix="/applications", tags=["applications"], dependencies=[Depends(_check_job_id)])
 
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b")
 # Exclude brackets so HN footnote markers (`[2]`) don't merge into the URL.
@@ -118,8 +126,8 @@ def _extract_salary_mentions(text: str) -> list[str]:
 
 
 @router.post("/archive-stale")
-def archive_stale(max_age_days: int = Query(default=7)):
-    """Archive found-status discoveries older than max_age_days."""
+def archive_stale(max_age_days: int = Query(default=7, ge=0, le=3650)):
+    """Archive found-status discoveries that were found more than max_age_days ago."""
     archived = tracker.archive_stale_discoveries(
         config.TRACKER_PATH, max_age_days=max_age_days,
     )
@@ -148,7 +156,7 @@ def rescore_all():
         old_score = entry.fit_score or 0.0
         if abs(old_score - fit.overall_score) > 0.001:
             tracker.update_status(
-                config.TRACKER_PATH, entry.job_id, entry.status,
+                config.TRACKER_PATH, entry.job_id, None,
                 fit_score=fit.overall_score,
             )
             updated += 1
@@ -216,11 +224,12 @@ def preview_application(request: PreviewRequest) -> PreviewResponse:
 
 @router.post("/discover", response_model=DiscoverResponse)
 def discover_application(request: DiscoverRequest) -> DiscoverResponse:
-    """Ingest a pre-scraped posting from the VM scraper. Idempotent on job_id."""
+    """Ingest a pre-scraped posting from the VM scraper. Idempotent per posting, on any day."""
     config.ensure_directories()
-    job_id = tracker.generate_job_id(request.company, request.title)
-
-    if tracker.job_id_exists(config.TRACKER_PATH, job_id):
+    job_id, known = tracker.job_id_for_posting(
+        config.TRACKER_PATH, request.company, request.title, request.url, request.source,
+    )
+    if known:
         return DiscoverResponse(job_id=job_id, status="exists")
 
     profile = dependencies.get_profile()
@@ -242,9 +251,6 @@ def discover_application(request: DiscoverRequest) -> DiscoverResponse:
             reason=f"Fit score {fit.overall_score:.0%} below threshold",
         )
 
-    raw_path = config.JOBS_RAW_DIR / f"{job_id}.txt"
-    raw_path.write_text(request.raw_text, encoding="utf-8")
-
     entry = TrackerEntry(
         job_id=job_id,
         date_added=date.today(),
@@ -258,7 +264,11 @@ def discover_application(request: DiscoverRequest) -> DiscoverResponse:
         source=request.source,
         next_action="review",
     )
-    tracker.add_entry(config.TRACKER_PATH, entry)
+    # Another request may have taken this job_id, or saved this posting, during the scoring.
+    added = tracker.add_posting(config.TRACKER_PATH, entry, config.JOBS_RAW_DIR, request.raw_text)
+    job_id = entry.job_id
+    if not added:
+        return DiscoverResponse(job_id=job_id, status="exists")
 
     if notifications.should_notify(fit.overall_score):
         notifications.send_new_job_notification(
@@ -364,7 +374,7 @@ def set_star(job_id: str, request: StarRequest):
     if entry is None:
         raise HTTPException(status_code=404, detail="Application not found.")
     tracker.update_status(
-        config.TRACKER_PATH, job_id, entry.status, starred=request.starred,
+        config.TRACKER_PATH, job_id, None, starred=request.starred,
     )
     refreshed = tracker.get_entry(config.TRACKER_PATH, job_id)
     if refreshed is None:
@@ -533,17 +543,15 @@ def tailor_from_tracker(job_id: str) -> TailorResponse:
         resume_tailor.save_resume_metadata(tailored, job_id, version)
         claim_auditor.save_audit_report(report, job_id, version)
 
-        next_status = entry.status
-        if next_status == TrackerStatus.FOUND:
-            next_status = TrackerStatus.PREPARED
         tracker.update_status(
             config.TRACKER_PATH,
             job_id,
-            next_status,
+            TrackerStatus.PREPARED,
             resume_path=str(resume_path),
             audit_verdict=report.overall_verdict.value,
             latest_resume_version=version,
             fit_score=fit.overall_score,
+            only_from=(TrackerStatus.FOUND,),
         )
 
     return TailorResponse(
@@ -552,6 +560,16 @@ def tailor_from_tracker(job_id: str) -> TailorResponse:
         audit_verdict=report.overall_verdict.value,
         message=f"Saved resume v{version:03d} for {entry.company} / {entry.role}.",
     )
+
+
+def _may_have_known_form(url: str) -> bool:
+    from src import browser_apply as ba
+
+    try:
+        # gh_jid marks a Greenhouse job that is shown on the company's own site.
+        return ba._detect_ats(url) is not None or "gh_jid=" in url
+    except ValueError:  # not a valid address
+        return False
 
 
 @router.post("/{job_id}/browser-apply", response_model=BrowserApplyResponse)
@@ -564,6 +582,23 @@ async def browser_apply(job_id: str, request: BrowserApplyRequest) -> BrowserApp
         raise HTTPException(status_code=404, detail="Application not found.")
 
     profile = dependencies.get_profile()
+    version = config.next_resume_version(job_id) - 1
+    # For an unsupported site, prefill_application returns the error without needing a PDF.
+    if (
+        version >= 1
+        and not config.version_paths(job_id, version)["pdf"].exists()
+        and _may_have_known_form(request.url_override or entry.url or "")
+    ):
+        try:
+            await pipeline.render_resume_pdf_for_version(
+                job_id, version, profile, list(dependencies.get_projects()), dependencies.get_rules(),
+            )
+        except Exception as exc:
+            return BrowserApplyResponse(
+                job_id=job_id,
+                url=request.url_override or entry.url or "",
+                error=f"Could not create the resume PDF: {exc}",
+            )
     result = await ba.prefill_application(
         job_id, profile,
         url_override=request.url_override,

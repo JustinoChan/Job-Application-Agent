@@ -21,8 +21,8 @@ export default function AuditReport({ report }: { report: AuditReportType }) {
           </tr>
         </thead>
         <tbody>
-          {report.entries.map((entry) => (
-            <tr key={`${entry.project_id}-${entry.fact_id}`}>
+          {report.entries.map((entry, index) => (
+            <tr key={index}>
               <td>{entry.verdict}</td>
               <td>{entry.fact_id}</td>
               <td>{entry.reason}</td>

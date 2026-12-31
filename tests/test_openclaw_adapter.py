@@ -2,6 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -44,12 +49,44 @@ class TestIsOpenclawAvailable:
             assert "2026.5.4" in reason
 
     def test_uses_current_env_command(self, monkeypatch):
-        monkeypatch.setenv("OPENCLAW_COMMAND", "C:/custom/openclaw.cmd")
+        monkeypatch.setenv("OPENCLAW_COMMAND", "C:/custom/openclaw.exe")
         with patch("src.openclaw_adapter.subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(returncode=0, stdout="OpenClaw test\n", stderr="")
             available, _ = is_openclaw_available()
         assert available is True
-        assert mock_run.call_args.args[0][0] == "C:/custom/openclaw.cmd"
+        assert mock_run.call_args.args[0][0] == "C:/custom/openclaw.exe"
+
+    def test_npm_install_on_windows_is_found_and_run_with_node(self, monkeypatch, tmp_path):
+        """npm on Windows installs openclaw.cmd, which subprocess does not find by its bare name."""
+        entry = tmp_path / "node_modules" / "openclaw" / "openclaw.mjs"
+        entry.parent.mkdir(parents=True)
+        entry.touch()
+        monkeypatch.setenv("OPENCLAW_COMMAND", "openclaw")
+        monkeypatch.setattr(shutil, "which", lambda name: os.path.join(tmp_path, f"{name}.CMD"))
+        with patch("src.openclaw_adapter.os.name", "nt"), patch("src.openclaw_adapter.subprocess.run") as mock_run:
+            mock_run.return_value = MagicMock(returncode=0, stdout="OpenClaw test\n", stderr="")
+            available, _ = is_openclaw_available()
+        assert available is True
+        assert mock_run.call_args.args[0] == ["node", str(entry), "--version"]
+
+    def test_other_cmd_file_on_windows_is_unavailable(self, monkeypatch):
+        monkeypatch.setenv("OPENCLAW_COMMAND", "C:/pnpm/openclaw.CMD")
+        with patch("src.openclaw_adapter.os.name", "nt"), patch("src.openclaw_adapter.subprocess.run") as mock_run:
+            available, reason = is_openclaw_available()
+        assert available is False
+        assert "npm" in reason
+        mock_run.assert_not_called()
+
+    def test_cli_reads_the_command_from_env_file(self, tmp_path):
+        """The command line must see the same .env as the server."""
+        shutil.copytree(Path(__file__).resolve().parent.parent / "src", tmp_path / "src")
+        (tmp_path / ".env").write_text("OPENCLAW_COMMAND=from-env-file\n", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if k != "OPENCLAW_COMMAND"}
+        result = subprocess.run(
+            [sys.executable, "-c", "import src.main, src.openclaw_adapter as a; print(a.get_openclaw_command())"],
+            cwd=tmp_path, env=env, capture_output=True, text=True, timeout=60,
+        )
+        assert result.stdout.strip() == "from-env-file", result.stderr
 
     def test_not_found(self):
         with patch("src.openclaw_adapter.subprocess.run", side_effect=FileNotFoundError):
@@ -81,7 +118,7 @@ class TestAskOpenclaw:
 
     @pytest.mark.asyncio
     async def test_uses_current_env_command_and_model(self, monkeypatch):
-        monkeypatch.setenv("OPENCLAW_COMMAND", "C:/custom/openclaw.cmd")
+        monkeypatch.setenv("OPENCLAW_COMMAND", "C:/custom/openclaw.exe")
         monkeypatch.setenv("OPENCLAW_MODEL", "openai-codex/test-model")
         proc = _mock_process(stdout=_openclaw_json("Hello world"))
         with patch("src.openclaw_adapter.asyncio.create_subprocess_exec", return_value=proc) as mock_exec:
@@ -89,8 +126,20 @@ class TestAskOpenclaw:
 
         assert result == "Hello world"
         args = mock_exec.call_args.args
-        assert args[0] == "C:/custom/openclaw.cmd"
+        assert args[0] == "C:/custom/openclaw.exe"
         assert args[args.index("--model") + 1] == "openai-codex/test-model"
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("command", ["C:/pnpm/openclaw.CMD", "C:/custom/openclaw.bat"])
+    async def test_prompt_never_goes_through_a_cmd_file(self, monkeypatch, command):
+        """cmd.exe would run text after an '&' in the job posting as a command."""
+        monkeypatch.setenv("OPENCLAW_COMMAND", command)
+        with patch("src.openclaw_adapter.os.name", "nt"), patch(
+            "src.openclaw_adapter.asyncio.create_subprocess_exec"
+        ) as mock_exec:
+            with pytest.raises(OpenClawError, match="install OpenClaw with npm"):
+                await ask_openclaw("Python & echo injected")
+        mock_exec.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_nonzero_exit(self):

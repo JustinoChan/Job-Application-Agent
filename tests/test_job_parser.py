@@ -1,6 +1,14 @@
 from __future__ import annotations
 
-from src.job_parser import _extract_company_and_title, parse_job_description
+import pytest
+
+from src.job_parser import (
+    _extract_bullet_lines,
+    _extract_company_and_title,
+    _extract_location,
+    _term_re,
+    parse_job_description,
+)
 from tests.conftest import AMAZON_JOB_TEXT, JAVA_JOB_TEXT, REACT_JOB_TEXT
 
 
@@ -84,3 +92,65 @@ class TestJobParsing:
         job = parse_job_description(REACT_JOB_TEXT, sample_profile, sample_projects, sample_rules)
         assert job.location is not None
         assert "San Francisco" in job.location or "Hybrid" in job.location
+
+    def test_same_posting_twice_compiles_no_new_patterns(self, sample_profile, sample_projects, sample_rules):
+        """There are more skill terms than Python's own regex cache holds, so the parser needs its own."""
+        parse_job_description(REACT_JOB_TEXT, sample_profile, sample_projects, sample_rules)
+        compiled = _term_re.cache_info().misses
+        parse_job_description(REACT_JOB_TEXT, sample_profile, sample_projects, sample_rules)
+        assert _term_re.cache_info().misses == compiled
+
+
+@pytest.mark.parametrize("line, expected", [
+    ("5+ years of Python experience", "5+ years of Python experience"),
+    ("3-5 years with Django", "3-5 years with Django"),
+    ("401(k) match", "401(k) match"),
+    ("24/7 on-call", "24/7 on-call"),
+    (".NET", ".NET"),
+    ("- 5+ years of Python", "5+ years of Python"),
+    ("• Python", "Python"),
+    ("* Python", "Python"),
+    ("+ Python", "Python"),
+    ("1. Python", "Python"),
+    ("2) Rust", "Rust"),
+])
+def test_bullet_marks_are_removed_but_numbers_stay(line, expected):
+    assert _extract_bullet_lines(line) == [expected]
+
+
+def test_leftover_marks_without_text_are_dropped():
+    assert _extract_bullet_lines("Python\n.\n-\n1.\n12\nRust") == ["Python", "Rust"]
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("Location: Berlin, Germany\nPython", "Berlin, Germany"),
+    ("Location\nBerlin, Germany\nPython", "Berlin, Germany"),
+    ("Location\n- Berlin, Germany\nPython", "Berlin, Germany"),
+    ("Location(s): Berlin or Paris", "Berlin or Paris"),
+    ("Office Location - Berlin", "Berlin"),
+    ("Office Location: remote", "remote"),
+    ("Location-based pay\nAustin, TX", "Austin, TX"),
+    ("Location & work mode\nThis role is based in Europe. You can work from anywhere.", "Europe"),
+    ("This role is based in San Francisco, CA. We use a hybrid work model.", "San Francisco, CA"),
+    ("Candidates based in the U.S. or Canada", "the U.S. or Canada"),
+    ("Relocation assistance may be available.\nAustin, TX", "Austin, TX"),
+    ("Canvas-based interfaces\nAustin, TX", "Austin, TX"),
+    ("This role is based in St. Louis, MO. We offer hybrid work.", "St. Louis, MO"),
+    ("Our office is located in Ft. Worth, TX", "Ft. Worth, TX"),
+    ("Workplace & Location\nSeoul, South Korea", "Seoul, South Korea"),
+    ("Primary Work Location\nAustin, Texas", "Austin, Texas"),
+    ("Location\nÖrebro, Sweden", "Örebro, Sweden"),
+    ("**Location**: Berlin, Germany", "Berlin, Germany"),
+    ("**Location:** Berlin, Germany", "Berlin, Germany"),
+    ("Location (hybrid): Berlin, Germany", "Berlin, Germany"),
+    ("Work location remote within Canada", "remote within Canada"),
+    ("Location\nhybrid, 2 days in Berlin", "hybrid, 2 days in Berlin"),
+    ("Location\n100% Remote (US)", "100% Remote (US)"),
+    ("Work location fully remote within Canada", "fully remote within Canada"),
+    ("Location\n12 Example Street, Berlin", "12 Example Street, Berlin"),
+    ("Based in: Berlin", "Berlin"),
+    ("**Located in:** Berlin", "Berlin"),
+    ("Locations\nJob categories\nRemote", "Remote"),
+])
+def test_location_is_not_taken_from_headings_or_whole_sentences(text, expected):
+    assert _extract_location(text) == expected

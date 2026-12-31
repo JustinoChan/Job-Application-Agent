@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import os
 import re
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
@@ -70,7 +73,9 @@ _COLUMN_DEFAULTS: dict[str, str] = {
 # the `notes` column, which destroyed manual notes on first edit. New
 # code uses the dedicated `source` column; this regex identifies legacy
 # notes values that should migrate over.
-_LEGACY_SOURCE_NOTES_RE = re.compile(r"^(hn|greenhouse|lever|ashby):", re.IGNORECASE)
+# It needs the exact `kind:slug` shape, so a note like "Greenhouse: applied"
+# stays a note.
+_LEGACY_SOURCE_NOTES_RE = re.compile(r"^(hn|greenhouse|lever|ashby):\S+$")
 
 # Legacy URL pollution: the HN scraper's regex used to capture footnote
 # markers like `[2]` and trailing punctuation. Detect and clean.
@@ -85,19 +90,43 @@ def _clean_url(url: str) -> str:
     """
     if not url:
         return ""
-    url = url.strip()
-    # HN footnote markers: `https://...[2]` — strip the trailing bracket pair.
-    url = re.sub(r"\[\d+\]$", "", url)
-    # Also strip stray trailing brackets entirely.
-    while url and url[-1] in "[]":
-        url = url[:-1]
-    while url and url[-1] in _URL_TRAILING_PUNCT:
-        url = url[:-1]
-    while url.endswith(")") and url.count(")") > url.count("("):
-        url = url[:-1]
-    while url and url[-1] in _URL_TRAILING_PUNCT:
-        url = url[:-1]
+    # Repeat until nothing changes, so cleaning a stored URL again gives the same URL.
+    before = None
+    while url != before:
+        before = url = url.strip()
+        # HN footnote markers: `https://...[2]` — strip the trailing bracket pair.
+        url = re.sub(r"\[\d+\]$", "", url)
+        # Also strip stray trailing brackets entirely.
+        while url and url[-1] in "[]":
+            url = url[:-1]
+        while url and url[-1] in _URL_TRAILING_PUNCT:
+            url = url[:-1]
+        while url.endswith(")") and url.count(")") > url.count("("):
+            url = url[:-1]
+        while url and url[-1] in _URL_TRAILING_PUNCT:
+            url = url[:-1]
     return url
+
+
+def _write_rows_unlocked(tracker_path: Path, rows: list[dict]) -> None:
+    """Write a temp file and swap it in, so a failed write keeps the old tracker."""
+    tmp_path = tracker_path.with_name(f"{tracker_path.name}.tmp")
+    try:
+        with open(tmp_path, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=TRACKER_COLUMNS)
+            writer.writeheader()
+            writer.writerows(rows)
+        # Windows refuses while another program, such as a virus scanner, has the file open.
+        for _ in range(20):
+            try:
+                os.replace(tmp_path, tracker_path)
+                break
+            except PermissionError:
+                time.sleep(0.1)
+        else:
+            os.replace(tmp_path, tracker_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
 
 def _migrate_if_needed_unlocked(tracker_path: Path) -> None:
@@ -126,13 +155,7 @@ def _migrate_if_needed_unlocked(tracker_path: Path) -> None:
     if header_current and not needs_data_cleanup:
         return
 
-    normalized = _normalize_rows(header, body)
-
-    with open(tracker_path, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=TRACKER_COLUMNS)
-        writer.writeheader()
-        for row in normalized:
-            writer.writerow(row)
+    _write_rows_unlocked(tracker_path, _normalize_rows(header, body))
 
 
 def _normalize_rows(header: list[str], body: list[list[str]]) -> list[dict[str, str]]:
@@ -154,8 +177,8 @@ def _normalize_rows(header: list[str], body: list[list[str]]) -> list[dict[str, 
         result = {col: row.get(col, _COLUMN_DEFAULTS.get(col, "")) for col in TRACKER_COLUMNS}
         # Move legacy scraper-source values out of `notes` into `source`
         # so manual notes have somewhere clean to live.
-        if not result.get("source") and _LEGACY_SOURCE_NOTES_RE.match(result.get("notes", "")):
-            result["source"] = result["notes"]
+        if not result.get("source") and _LEGACY_SOURCE_NOTES_RE.match(result.get("notes", "").strip()):
+            result["source"] = result["notes"].strip()
             result["notes"] = ""
         # Clean URLs polluted by the old extractor (HN `[N]` footnote
         # markers, trailing punctuation, unbalanced parens).
@@ -203,7 +226,92 @@ def generate_job_id(company: str, title: str) -> str:
     slug = slug.lower()
     slug = re.sub(r"[^\w\s-]", "", slug)
     slug = re.sub(r"[\s_]+", "-", slug)
-    return slug[:60]
+    if len(slug) > 60:
+        # Cutting alone gives two long titles with the same start one ID.
+        slug = f"{slug[:53].rstrip('-')}-{hashlib.sha1(slug.encode()).hexdigest()[:6]}"
+    return slug
+
+
+def _read_rows_unlocked(tracker_path: Path) -> list[dict]:
+    if not tracker_path.exists():
+        return []
+    _migrate_if_needed_unlocked(tracker_path)
+    with open(tracker_path, "r", newline="", encoding=TRACKER_READ_ENCODING) as f:
+        return list(csv.DictReader(f))
+
+
+def _free_job_id(rows: list[dict], company: str, title: str, url: str | None, source: str | None) -> str:
+    """Like generate_job_id, but adds -2, -3, ... while a row with another URL or source has the ID."""
+    base = job_id = generate_job_id(company, title)
+    url = _clean_url(url or "")
+    by_id = {row["job_id"]: row for row in rows}
+    number = 1
+    while (row := by_id.get(job_id)) and (
+        (url and _clean_url(row["url"] or "") not in ("", url))
+        or (source and (row["source"] or "") not in ("", source))
+    ):
+        number += 1
+        job_id = f"{base[:60 - len(str(number)) - 1].rstrip('-')}-{number}"
+    return job_id
+
+
+def _find_posting(rows: list[dict], company: str, role: str, url: str | None, source: str | None) -> str | None:
+    url = _clean_url(url or "")
+    for row in rows:
+        if (
+            (row["company"], row["role"], _clean_url(row["url"] or "")) == (company, role, url)
+            and (not source or not row["source"] or row["source"] == source)
+        ):
+            return row["job_id"]
+    return None
+
+
+def _job_id_for_posting(
+    rows: list[dict], company: str, role: str, url: str | None, source: str | None
+) -> tuple[str, bool]:
+    job_id = _find_posting(rows, company, role, url, source) or _free_job_id(rows, company, role, url, source)
+    return job_id, any(row["job_id"] == job_id for row in rows)
+
+
+def job_id_for_manual_save(tracker_path: Path, company: str, title: str, url: str | None) -> str:
+    """Return the job_id of the row with this URL, from any day or source, or else a free one."""
+    with tracker_lock():
+        rows = _read_rows_unlocked(tracker_path)
+        # Of several rows with this URL, use the newest one that is not archived.
+        rows.sort(key=lambda row: (row["status"] != TrackerStatus.ARCHIVED.value, row["date_added"]), reverse=True)
+        known_job_id = _find_posting(rows, company, title, url, None) if _clean_url(url or "") else None
+        return known_job_id or _free_job_id(rows, company, title, url, None)
+
+
+def job_id_for_posting(
+    tracker_path: Path, company: str, role: str, url: str, source: str | None
+) -> tuple[str, bool]:
+    """Return the job_id for this posting and whether it already has a row, whatever day it was found.
+
+    A row from another source is a different posting: each monthly HN thread
+    has its own source, and its posts often share a title and a homepage URL.
+    """
+    with tracker_lock():
+        return _job_id_for_posting(_read_rows_unlocked(tracker_path), company, role, url, source)
+
+
+def add_posting(tracker_path: Path, entry: TrackerEntry, raw_dir: Path, raw_text: str) -> bool:
+    """Add a discovered posting with its raw text and set entry.job_id to the ID it got.
+
+    Returns False if the posting already has a row; entry.job_id is then that
+    row's ID. The lookup, the choice of the ID and the append share one lock,
+    so two postings discovered at the same moment never get the same ID.
+    """
+    with tracker_lock():
+        _ensure_tracker_exists_unlocked(tracker_path)
+        rows = _read_rows_unlocked(tracker_path)
+        entry.job_id, known = _job_id_for_posting(rows, entry.company, entry.role, entry.url, entry.source)
+        if known:
+            return False
+        (raw_dir / f"{entry.job_id}.txt").write_text(raw_text, encoding="utf-8")
+        with open(tracker_path, "a", newline="", encoding="utf-8") as f:
+            csv.DictWriter(f, fieldnames=TRACKER_COLUMNS).writerow(_entry_to_row(entry))
+        return True
 
 
 def add_entry(tracker_path: Path, entry: TrackerEntry) -> bool:
@@ -211,9 +319,9 @@ def add_entry(tracker_path: Path, entry: TrackerEntry) -> bool:
     job_id already existed.
 
     The existence check and the append happen inside a single lock
-    acquisition. Callers like the /discover endpoint do their own
+    acquisition. Callers like confirm_application do their own
     job_id_exists() pre-check, but that is a separate lock acquisition —
-    leaving a TOCTOU window where two concurrent discoveries of the same
+    leaving a TOCTOU window where two concurrent saves of the same
     posting could both append. Doing the check-and-append atomically here
     closes that window so the tracker can never accumulate duplicate rows.
     """
@@ -271,11 +379,7 @@ def restore_tracker(
             )
 
         tracker_path.parent.mkdir(parents=True, exist_ok=True)
-        normalized = _normalize_rows(header, body)
-        with open(tracker_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=TRACKER_COLUMNS)
-            writer.writeheader()
-            writer.writerows(normalized)
+        _write_rows_unlocked(tracker_path, _normalize_rows(header, body))
         return pre_restore_path
 
 
@@ -291,7 +395,7 @@ def _backup_tracker_unlocked(tracker_path: Path, backup_dir: Path | None, prefix
 def update_status(
     tracker_path: Path,
     job_id: str,
-    new_status: TrackerStatus,
+    new_status: TrackerStatus | None,
     notes: str | None = None,
     resume_path: str | None = None,
     audit_verdict: str | None = None,
@@ -309,7 +413,13 @@ def update_status(
     interview_stage_set: bool = False,
     source_quality: int | None = None,
     source_quality_set: bool = False,
+    only_from: tuple[TrackerStatus, ...] | None = None,
 ) -> bool:
+    """Update one row. Returns False if the job_id is not in the tracker.
+
+    new_status=None keeps the row's status. With only_from, the status changes
+    only if the row still has one of those, so later progress is never undone.
+    """
     with tracker_lock():
         if not tracker_path.exists():
             return False
@@ -321,7 +431,8 @@ def update_status(
             reader = csv.DictReader(f)
             for row in reader:
                 if row["job_id"] == job_id:
-                    row["status"] = new_status.value
+                    if new_status is not None and (only_from is None or row["status"] in only_from):
+                        row["status"] = new_status.value
                     row["date_updated"] = date.today().isoformat()
                     if notes is not None:
                         row["notes"] = notes
@@ -353,10 +464,7 @@ def update_status(
                 rows.append(row)
 
         if found:
-            with open(tracker_path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=TRACKER_COLUMNS)
-                writer.writeheader()
-                writer.writerows(rows)
+            _write_rows_unlocked(tracker_path, rows)
 
         return found
 
@@ -387,10 +495,7 @@ def bulk_update_status(
                 rows.append(row)
 
         if updated:
-            with open(tracker_path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=TRACKER_COLUMNS)
-                writer.writeheader()
-                writer.writerows(rows)
+            _write_rows_unlocked(tracker_path, rows)
         return updated
 
 
@@ -411,9 +516,10 @@ def archive_stale_discoveries(
     tracker_path: Path,
     max_age_days: int = 7,
 ) -> int:
-    """Archive found-status jobs older than max_age_days.
+    """Archive found-status jobs that were found more than max_age_days ago.
 
-    Uses posted_at if available, otherwise date_added.
+    Counts from date_added, not posted_at: the scraper also finds postings
+    that are already weeks old, and those still need a review.
     Skips starred jobs and anything beyond 'found' status.
     """
     cutoff = date.today() - timedelta(days=max_age_days)
@@ -440,11 +546,8 @@ def archive_stale_discoveries(
                     rows.append(row)
                     continue
 
-                posted_raw = (row.get("posted_at") or "").strip()
-                added_raw = row.get("date_added", "")
-                ref_date_str = posted_raw or added_raw
                 try:
-                    ref_date = date.fromisoformat(ref_date_str)
+                    ref_date = date.fromisoformat(row.get("date_added", ""))
                 except (ValueError, TypeError):
                     rows.append(row)
                     continue
@@ -457,10 +560,7 @@ def archive_stale_discoveries(
                 rows.append(row)
 
         if archived:
-            with open(tracker_path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=TRACKER_COLUMNS)
-                writer.writeheader()
-                writer.writerows(rows)
+            _write_rows_unlocked(tracker_path, rows)
 
     return archived
 
@@ -506,10 +606,7 @@ def delete_entry(tracker_path: Path, job_id: str) -> bool:
                     continue
                 rows.append(row)
         if found:
-            with open(tracker_path, "w", newline="", encoding="utf-8") as f:
-                writer = csv.DictWriter(f, fieldnames=TRACKER_COLUMNS)
-                writer.writeheader()
-                writer.writerows(rows)
+            _write_rows_unlocked(tracker_path, rows)
         return found
 
 
@@ -551,7 +648,7 @@ def print_tracker(entries: list[TrackerEntry]) -> None:
         return
 
     table = Table(title="Job Application Tracker", show_header=True)
-    table.add_column("Job ID", style="cyan", max_width=30)
+    table.add_column("Job ID", style="cyan", overflow="fold")
     table.add_column("Company")
     table.add_column("Role")
     table.add_column("Status")

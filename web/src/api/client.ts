@@ -41,6 +41,14 @@ api.interceptors.request.use((config) => {
   return config;
 });
 
+// The server sends `detail` as text, as a list (validation errors) or as an object with a message.
+export function errorText(err: any): string {
+  const detail = err.response?.data?.detail;
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) return detail.map((item) => item.msg).join("; ");
+  return detail?.message || err.message;
+}
+
 export async function listApplications(includeArchived = false): Promise<TrackerEntry[]> {
   const response = await api.get<TrackerEntry[]>("/applications/", {
     params: { include_archived: includeArchived }
@@ -88,9 +96,10 @@ export async function confirmApplication(payload: {
   return response.data;
 }
 
+// Without a status the server keeps the one it has, which may be newer than the page's.
 export async function updateStatus(
   jobId: string,
-  status: TrackerStatus,
+  status: TrackerStatus | undefined,
   notes?: string,
   feedback?: {
     response_date?: string | null;

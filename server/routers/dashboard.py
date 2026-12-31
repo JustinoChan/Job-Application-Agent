@@ -19,17 +19,6 @@ def dashboard_stats() -> DashboardStatsResponse:
     ]
     total = len(entries)
     counts = Counter(entry.status.value for entry in entries)
-    submitted_or_later = sum(
-        counts[status.value]
-        for status in [
-            TrackerStatus.SUBMITTED,
-            TrackerStatus.INTERVIEW,
-            TrackerStatus.ASSESSMENT,
-            TrackerStatus.OFFER,
-            TrackerStatus.REJECTED,
-            TrackerStatus.GHOSTED,
-        ]
-    )
     responded_statuses = {
         TrackerStatus.INTERVIEW,
         TrackerStatus.ASSESSMENT,
@@ -39,6 +28,12 @@ def dashboard_stats() -> DashboardStatsResponse:
     response_count = sum(
         1 for entry in entries
         if entry.response_date or entry.response_type or entry.status in responded_statuses
+    )
+    # A recorded response means the job was submitted, even if its status was never moved on.
+    submitted_or_later = sum(
+        1 for entry in entries
+        if entry.response_date or entry.response_type
+        or entry.status in responded_statuses | {TrackerStatus.SUBMITTED, TrackerStatus.GHOSTED}
     )
     interviews = counts[TrackerStatus.INTERVIEW.value] + counts[TrackerStatus.ASSESSMENT.value] + counts[TrackerStatus.OFFER.value]
     offers = counts[TrackerStatus.OFFER.value]

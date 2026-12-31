@@ -93,7 +93,7 @@ def ingest_job(
         title="Parsed Job Posting",
     ))
 
-    job_id = tracker.generate_job_id(job.company, job.title)
+    job_id = tracker.job_id_for_manual_save(config.TRACKER_PATH, job.company, job.title, url)
 
     if tracker.job_id_exists(config.TRACKER_PATH, job_id):
         console.print(f"[yellow]Job '{job_id}' already exists in tracker. Skipping duplicate entry.[/yellow]")
@@ -106,6 +106,7 @@ def ingest_job(
             date_added=date.today(),
             company=job.company,
             role=job.title,
+            location=job.location,
             url=url,
             status=TrackerStatus.FOUND,
         )
@@ -171,6 +172,7 @@ def tailor(
             company=company_override,
             title=title_override,
             url=entry.url if entry else None,
+            job_id=job_id,
         )
     except pipeline_mod.PipelineAuditError as exc:
         claim_auditor.print_audit_report(exc.result.report)
@@ -305,7 +307,8 @@ def cover_letter_cmd(
         console.print("[dim]Review the audit and regenerate or edit the source facts before rendering PDF.[/dim]")
     else:
         console.print(f"[bold green]Cover letter v{result.version:03d} prepared.[/bold green]")
-        console.print(f"Run [bold]python -m src.main render-cover-letter-pdf {result.job_id}[/bold] to generate PDF.")
+        option = " --allow-warn" if result.report.overall_verdict == AuditVerdict.WARN else ""
+        console.print(f"Run [bold]python -m src.main render-cover-letter-pdf {result.job_id}{option}[/bold] to generate PDF.")
 
 
 @app.command(name="render-cover-letter-pdf")
@@ -327,19 +330,23 @@ def render_cover_letter_pdf(
     rules = config.load_rules()
 
     try:
-        html_path = pipeline_mod.render_cover_letter_html_for_version(job_id, version, profile, projects, rules)
-        console.print(f"[green]HTML saved:[/green] {html_path}")
         pdf_path = asyncio.run(
-            pipeline_mod.render_cover_letter_pdf_for_version(job_id, version, profile, projects, rules)
+            pipeline_mod.render_cover_letter_pdf_for_version(
+                job_id, version, profile, projects, rules, allow_warn=allow_warn,
+            )
         )
     except FileNotFoundError as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(1)
     except pipeline_mod.CoverLetterAuditError as exc:
         claim_auditor.print_audit_report(exc.report)
-        console.print("[bold red]Audit FAILED. PDF generation blocked.[/bold red]")
+        if exc.report.overall_verdict == AuditVerdict.WARN:
+            console.print("[bold yellow]Audit has warnings. Use --allow-warn to proceed.[/bold yellow]")
+        else:
+            console.print("[bold red]Audit FAILED. PDF generation blocked.[/bold red]")
         raise typer.Exit(1)
 
+    console.print(f"[green]HTML saved:[/green] {pdf_path.with_suffix('.html')}")
     console.print(f"[green]PDF saved:[/green] {pdf_path}")
     console.print(f"\n[bold green]Cover letter v{version:03d} rendered successfully.[/bold green]")
 
@@ -388,6 +395,7 @@ def log(
         console.print(f"[green]Updated {job_id} -> {new_status}[/green]")
     else:
         console.print(f"[red]Job ID '{job_id}' not found in tracker.[/red]")
+        raise typer.Exit(1)
 
 
 @app.command(name="backup-tracker")
@@ -549,7 +557,7 @@ def rescore(
         new_score = fit.overall_score
         if abs(old_score - new_score) > 0.001:
             tracker.update_status(
-                config.TRACKER_PATH, entry.job_id, entry.status,
+                config.TRACKER_PATH, entry.job_id, None,
                 fit_score=new_score,
             )
             delta = new_score - old_score

@@ -1,5 +1,6 @@
 import { FormEvent, useState } from "react";
 import axios from "axios";
+import { errorText } from "../api/client";
 
 interface LoginProps {
   onLogin: () => void;
@@ -23,9 +24,14 @@ export default function Login({ onLogin }: LoginProps) {
 
     setVerifying(true);
     try {
-      await axios.get(`${API_BASE}/api/applications/openclaw-status`, {
+      const response = await axios.get(`${API_BASE}/api/applications/openclaw-status`, {
         headers: { Authorization: `Bearer ${trimmed}` }
       });
+      // A static host answers unknown paths with index.html and status 200.
+      if (typeof response.data?.available !== "boolean") {
+        setError("Could not reach the API. Check that VITE_API_URL was set for this build.");
+        return;
+      }
       localStorage.setItem("JOB_AGENT_API_TOKEN", trimmed);
       localStorage.setItem("JOB_AGENT_AUTHENTICATED", "true");
       onLogin();
@@ -36,7 +42,7 @@ export default function Login({ onLogin }: LoginProps) {
       } else if (status === undefined) {
         setError("Could not reach the API. Check the tunnel.");
       } else {
-        setError(err.response?.data?.detail || err.message);
+        setError(errorText(err));
       }
     } finally {
       setVerifying(false);
@@ -52,8 +58,9 @@ export default function Login({ onLogin }: LoginProps) {
         </div>
         {error && <div className="error-banner">{error}</div>}
         <div>
-          <label>API Token</label>
+          <label htmlFor="api-token">API Token</label>
           <input
+            id="api-token"
             autoComplete="current-password"
             autoFocus
             type="password"

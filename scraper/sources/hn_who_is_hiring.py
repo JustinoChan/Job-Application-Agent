@@ -64,6 +64,13 @@ _ROLE_KEYWORD_RE = re.compile(
     r"writer|editor|recruiter|operations"
     r")\b"
 )
+# Words that clearly name a job. "AI", "engineering" or "staff" may also describe
+# a place: "New York, NY (AI lab)", "Remote, data team in EU".
+_JOB_RE = re.compile(
+    r"(?i)\b(?:(?:engineer|developer|programmer|scientist|analyst|researcher|architect|designer|"
+    r"manager|director|lead|consultant|specialist|writer|accountant|owner|executive|swe|sre)s?|cto|roles|positions)\b"
+)
+_WORK_MODE_RE = re.compile(r"(?i)\W*(?:(?:fully|100\s?%|US|EU|UK)\W+)?(?:remote|hybrid|on[\s\-]?site)\b")
 
 
 @register("hn_who_is_hiring")
@@ -142,13 +149,19 @@ def _find_latest_thread(http: httpx.Client, politeness: Politeness) -> dict | No
     return None
 
 
+def _main_text(slot: str) -> str:
+    """The slot without its employment type and without notes such as "(head office)"."""
+    return _EMPLOYMENT_RE.sub("", re.sub(r"\([^)]*\)?", "", slot))
+
+
 def _parse_header(comment_text: str) -> tuple[str, str, str]:
     """Return (company, title, location) from an HN hiring comment header.
 
     The first pipe slot is taken as the company. Remaining slots are
     classified: the first one matching a location pattern becomes the
-    location, and the first slot that doesn't match location / employment
-    type / compensation / sponsorship patterns becomes the title.
+    location, and the first slot that names a role, or else the first one that
+    doesn't match location / employment type / compensation / sponsorship
+    patterns, becomes the title.
     """
     first_line = next((line.strip() for line in comment_text.splitlines() if line.strip()), "")
     if not first_line:
@@ -157,20 +170,33 @@ def _parse_header(comment_text: str) -> tuple[str, str, str]:
     if not parts:
         return "", "", ""
     company = parts[0]
+    slots = [p for p in parts[1:] if not re.fullmatch(r"https?://\S+", p)]  # without the company's website
+    job_slots = [
+        s for s in slots if len(s) <= 80 and not _WORK_MODE_RE.match(s) and _JOB_RE.search(_main_text(s))
+    ]
 
     location = ""
     title = ""
     fallback_title = ""
-    for slot in parts[1:]:
-        is_location = bool(_LOCATION_RE.search(slot))
+    for slot in slots:
+        is_long_prose = len(slot) > 80  # likely a company description, not a title
+        # "Software Engineer, Backend" also looks like "City, Country" and
+        # "Smart Contract Engineer" like an employment type: a role wins.
+        # "Remote Backend Engineer" and "Research, ML, infra" are less clear, so
+        # they count as a role only if no other slot names a job.
+        is_role = slot in job_slots or (
+            not job_slots
+            and not is_long_prose
+            and bool((_JOB_RE if _WORK_MODE_RE.match(slot) else _ROLE_KEYWORD_RE).search(_main_text(slot)))
+        )
+        is_location = not is_role and bool(_LOCATION_RE.search(slot))
         is_employment = bool(_EMPLOYMENT_RE.search(slot))
         is_comp = bool(_COMP_RE.search(slot))
         is_sponsor = bool(_SPONSOR_RE.search(slot))
-        is_long_prose = len(slot) > 80  # likely a company description, not a title
         if not location and is_location:
             location = slot
             continue
-        if is_employment or is_comp or is_sponsor or is_location:
+        if not is_role and (is_employment or is_comp or is_sponsor or is_location):
             continue
         # Strong signal: a role keyword wins regardless of slot order.
         if not title and _ROLE_KEYWORD_RE.search(slot):

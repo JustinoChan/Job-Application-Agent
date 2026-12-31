@@ -41,7 +41,7 @@ def iter_postings(entry: WatchlistEntry, http: httpx.Client, politeness: Politen
         if not title_matches(title, entry.match_titles):
             continue
         link = job.get("jobUrl") or job.get("applyUrl") or ""
-        location = job.get("locationName") or ""
+        location = job.get("location") or ""
         body = html_to_text(job.get("descriptionHtml") or job.get("description") or "")
         raw_text = _compose_text(title, company_name, location, body)
         posted_at = parse_iso_date(job.get("publishedAt") or job.get("updatedAt"))

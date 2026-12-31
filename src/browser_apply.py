@@ -6,7 +6,7 @@ tailored resume PDF, then **pause** so the user can review and click
 Submit themselves. We never auto-submit.
 
 Supported ATS platforms:
-  - Greenhouse (boards.greenhouse.io)
+  - Greenhouse (boards.greenhouse.io, also when the job link is on the company's own site)
   - Lever      (jobs.lever.co)
 
 Usage from the API:
@@ -16,8 +16,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import parse_qs, quote, urlparse
 
 from src import config, tracker
 from src.models import MasterProfile
@@ -36,12 +38,21 @@ class PrefillResult:
 
 
 def _detect_ats(url: str) -> str | None:
-    low = url.lower()
-    if "greenhouse.io" in low or "boards.greenhouse" in low:
-        return "greenhouse"
-    if "lever.co" in low or "jobs.lever" in low:
-        return "lever"
+    # Compare the host, not the whole URL: the page gets the user's name, email and resume.
+    host = urlparse(url).hostname or ""
+    for domain, ats in (("greenhouse.io", "greenhouse"), ("lever.co", "lever")):
+        if host == domain or host.endswith("." + domain):
+            return ats
     return None
+
+
+def _greenhouse_form_url(url: str, source: str | None) -> str:
+    """Greenhouse's own form page for a job that links to the company's site, or "" if it is not one."""
+    kind, _, board = (source or "").partition(":")
+    job = parse_qs(urlparse(url).query).get("gh_jid", [""])[0]
+    if kind != "greenhouse" or not board or not job.isdecimal():
+        return ""
+    return f"https://boards.greenhouse.io/embed/job_app?for={quote(board, safe='')}&token={job}"
 
 
 def _latest_resume_pdf(job_id: str) -> Path | None:
@@ -50,12 +61,37 @@ def _latest_resume_pdf(job_id: str) -> Path | None:
         return None
     paths = config.version_paths(job_id, version)
     pdf = paths["pdf"]
-    if pdf.exists():
-        return pdf
-    html = paths["html"]
-    if html.exists():
-        return html
-    return None
+    return pdf if pdf.exists() else None
+
+
+# For each upload field: its own id, name and label, then the text of the group
+# around it, if the group has no other upload field that the text may be about.
+_UPLOAD_HINTS_JS = """fields => fields.map(f => {
+    const labels = (f.getAttribute("aria-labelledby") ?? "").split(" ").map(id => document.getElementById(id));
+    const group = f.closest("fieldset, [role=group]");
+    return [
+        [f.id, f.name, f.ariaLabel, ...[...f.labels, ...labels].map(l => l?.textContent)].join(" "),
+        group?.querySelectorAll("input[type=file]").length === 1 ? group.textContent : "",
+    ];
+})"""
+
+
+def _upload_kind(hint: str) -> str:
+    if re.search(r"cover[\s_-]*letter|(?<![a-z])cover", hint, re.IGNORECASE):
+        return "cover letter"
+    return "resume" if re.search(r"r[eé]sum[eé]|(?<![a-z])cv(?![a-z])", hint, re.IGNORECASE) else ""
+
+
+async def _resume_field(page):
+    """The upload field marked as resume, or else the only one, unless its own marks or group say cover letter."""
+    fields = page.locator("input[type='file']")
+    hints = await fields.evaluate_all(_UPLOAD_HINTS_JS)
+    kinds = [_upload_kind(own) for own, _ in hints]
+    if "resume" not in kinds:
+        kinds = [_upload_kind(own) or _upload_kind(group) for own, group in hints]
+    if "resume" in kinds:
+        return fields.nth(kinds.index("resume"))
+    return fields.nth(0) if kinds == [""] else None
 
 
 async def _fill_greenhouse(page, profile: MasterProfile, resume_path: Path | None) -> list[str]:
@@ -92,15 +128,13 @@ async def _fill_greenhouse(page, profile: MasterProfile, resume_path: Path | Non
                 pass
 
     if resume_path and resume_path.exists():
-        for sel in ["input[type='file']", "#resume_file", "input[name*='resume']"]:
-            try:
-                el = page.locator(sel)
-                if await el.count() > 0:
-                    await el.set_input_files(str(resume_path))
-                    filled.append("resume")
-                    break
-            except Exception:
-                pass
+        try:
+            el = await _resume_field(page)
+            if el:
+                await el.set_input_files(str(resume_path))
+                filled.append("resume")
+        except Exception:
+            pass
 
     education = profile.education[0] if getattr(profile, "education", None) else None
     if education:
@@ -163,8 +197,8 @@ async def _fill_lever(page, profile: MasterProfile, resume_path: Path | None) ->
 
     if resume_path and resume_path.exists():
         try:
-            el = page.locator("input[type='file']")
-            if await el.count() > 0:
+            el = await _resume_field(page)
+            if el:
                 await el.set_input_files(str(resume_path))
                 filled.append("resume")
         except Exception:
@@ -183,18 +217,30 @@ async def prefill_application(
     """Open the apply page, pre-fill fields, attach resume, then pause.
 
     The browser stays open so the user can review, fix anything, and
-    click Submit themselves. Returns once the page is loaded and filled.
+    click Submit themselves. Returns only after they resume or close it.
     """
     entry = tracker.get_entry(config.TRACKER_PATH, job_id)
     url = url_override or (entry.url if entry else None)
     if not url:
         return PrefillResult(job_id=job_id, url="", error="No apply URL found")
 
-    ats = _detect_ats(url)
+    apply_url = url
+    try:
+        ats = _detect_ats(url)
+        if not ats:
+            apply_url = _greenhouse_form_url(url, entry.source if entry else None)
+            ats = _detect_ats(apply_url)
+    except ValueError:  # not a valid address, for example "https://[x"
+        ats = None
     if not ats:
         return PrefillResult(job_id=job_id, url=url, error=f"Unsupported ATS platform for URL: {url}")
 
     resume_path = _latest_resume_pdf(job_id)
+    if resume_path is None:
+        return PrefillResult(
+            job_id=job_id, url=url,
+            error="There is no PDF of the latest resume yet. Click Download PDF on the Resume tab, then try again.",
+        )
 
     try:
         from playwright.async_api import async_playwright
@@ -214,20 +260,30 @@ async def prefill_application(
             )
             page = await context.new_page()
 
-            apply_url = url
-            if ats == "greenhouse" and "/apply" not in url:
-                apply_url = url.rstrip("/") + "/apply"
-            elif ats == "lever" and "/apply" not in url:
-                apply_url = url.rstrip("/") + "/apply"
+            # Greenhouse has the form on the job page itself; Lever has it one step further.
+            parts = urlparse(url)
+            path = parts.path.rstrip("/")
+            if ats == "lever" and not path.endswith("/apply"):
+                apply_url = parts._replace(path=path + "/apply").geturl()
 
-            await page.goto(apply_url, wait_until="networkidle", timeout=30000)
+            response = await page.goto(apply_url, wait_until="networkidle", timeout=30000)
             await page.wait_for_timeout(1500)
+
+            if response and response.status >= 400:
+                result.error = f"The apply page answered with HTTP {response.status}. The job may be closed."
+            elif _detect_ats(page.url) != ats:
+                result.error = "The job link leads to another site, so nothing was filled in. Please apply there by hand."
+            if result.error:
+                await browser.close()
+                return result
 
             if ats == "greenhouse":
                 result.fields_filled = await _fill_greenhouse(page, profile, resume_path)
             elif ats == "lever":
                 result.fields_filled = await _fill_lever(page, profile, resume_path)
 
+            if not result.fields_filled:
+                result.error = "No known form fields were found on the page. The job may be closed."
             result.resume_attached = "resume" in result.fields_filled
             result.paused = True
 

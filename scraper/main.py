@@ -76,8 +76,8 @@ def _filter_by_age(postings: list[DiscoveredPosting], cutoff: date) -> list[Disc
     """Drop postings with `posted_at` older than `cutoff`.
 
     Postings without `posted_at` are kept (we can't tell their age, and
-    some adapters legitimately can't surface a date). A WARNING line is
-    emitted for each dropped posting so the user can see what was filtered.
+    some adapters legitimately can't surface a date). A log line is
+    written for each dropped posting so the user can see what was filtered.
     """
     kept: list[DiscoveredPosting] = []
     for p in postings:
@@ -125,7 +125,7 @@ def run(self_test: bool = False) -> int:
     if self_test:
         postings.append(SELF_TEST_POSTING)
 
-    entries = _load_watchlist(config)
+    entries = [] if self_test else _load_watchlist(config)
     if entries:
         politeness = Politeness(
             inter_request_delay_seconds=config.inter_request_delay_seconds,
@@ -187,12 +187,13 @@ def run(self_test: bool = False) -> int:
         sent, saved, exists, skipped, failed,
     )
 
-    try:
-        archived = api.archive_stale(max_age_days=7)
-        if archived:
-            log.info("archived %d stale discoveries (>7 days old)", archived)
-    except Exception as exc:
-        log.warning("archive-stale call failed: %s", exc)
+    if not self_test:
+        try:
+            archived = api.archive_stale(max_age_days=7)
+            if archived:
+                log.info("archived %d stale discoveries (found >7 days ago)", archived)
+        except Exception as exc:
+            log.warning("archive-stale call failed: %s", exc)
 
     api.close()
     return 0 if failed == 0 else 1

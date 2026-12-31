@@ -1258,6 +1258,26 @@ label {
   background: #e2e8f0;
 }
 
+/* Header text as a button so Tab and Enter work; looks like plain header text. */
+.sort-btn {
+  background: none;
+  color: inherit;
+  font: inherit;
+  letter-spacing: inherit;
+  outline-offset: 3px;
+  padding: 0;
+  text-transform: inherit;
+}
+
+.sort-btn:hover:not(:disabled) {
+  background: none;
+  box-shadow: none;
+}
+
+.sort-btn:active:not(:disabled) {
+  transform: none;
+}
+
 .application-table tr.selected {
   background: var(--accent-light);
 }

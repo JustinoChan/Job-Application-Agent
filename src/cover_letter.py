@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import date
+from decimal import Decimal
 
 from src import claim_auditor, openclaw_adapter
 from src.models import (
@@ -38,6 +39,10 @@ KNOWN_TECH_TERMS = {
     "firebase", "supabase", "auth0", "okta",
     "playwright", "selenium", "jest", "pytest", "junit", "cypress",
     "nginx", "apache", "kong",
+    "elixir", "erlang", "haskell", "clojure", "ocaml", "matlab", "powershell",
+    "jquery", "redux", "webpack", "spring boot", "langchain", "sagemaker",
+    "cassandra", "sqlite", "neo4j", "memcached", "clickhouse", "redshift",
+    "openshift", "grafana", "opentelemetry", "protobuf",
 }
 
 # Tech terms that collide with common English words. Scanning for these in
@@ -47,6 +52,7 @@ KNOWN_TECH_TERMS = {
 # forbidden-phrase and source-overlap checks still guard real over-claims.
 AMBIGUOUS_TECH = {
     "express", "go", "r", "c", "spark", "bun", "rails", "swift", "ember", "kong",
+    "spring",
 }
 
 CLAIM_VERBS = {
@@ -133,6 +139,14 @@ def _scan_unsourced_tech(text: str, allowlist: set[str]) -> list[str]:
             if tech not in allowlist:
                 unsourced.append(tech)
     return unsourced
+
+
+def _without_company_name(text: str, company: str) -> str:
+    name = claim_auditor.short_company_name(company)
+    if not name:
+        return text
+    pattern = r"\s+".join(map(re.escape, name.split()))
+    return re.sub(rf"(?<!\w){pattern}(?!\w)", " ", text, flags=re.IGNORECASE)
 
 
 def _build_prompt(
@@ -343,6 +357,60 @@ def _source_texts(
     return facts + profile_sources + project_sources
 
 
+def _audit_numbers(
+    full_text: str,
+    sources: list[str],
+    own_tech: set[str],
+    profile: MasterProfile,
+    projects: list[Project],
+    job: JobPosting,
+) -> list[AuditEntry]:
+    """Digit numbers must come from the candidate's data or the job title; the posting alone earns a WARN."""
+    known = "\n".join([
+        *sources,
+        profile.summary or "",
+        *(f"{edu.gpa or ''} {' '.join(edu.relevant_coursework)}" for edu in profile.education),
+        *(project.date_range or "" for project in projects),
+        job.title,
+        job.company,
+    ])
+    known_values = {value for _, value in _find_amounts(known)}
+    job_values = {value for _, value in _find_amounts(job.raw_text)}
+
+    # The digit of a known name is not an amount: "Python 3", or "MySQL8" written as "MySQL 8" or "MySQL 8.0".
+    for name in own_tech.union(_NAME_WITH_DIGITS.findall(known)):
+        if re.search(r"\d", name):
+            pattern = re.sub(r"(?<=[^\W\d])(?=\d)", r"[\\s-]?", re.escape(name))
+            full_text = re.sub(rf"(?<!\w){pattern}(?:\.0)?(?!\.?\w)", " ", full_text, flags=re.IGNORECASE)
+
+    entries: list[AuditEntry] = []
+    for number, value in dict.fromkeys(_find_amounts(full_text)):
+        if value in known_values:
+            continue
+        in_posting = value in job_values
+        entries.append(AuditEntry(
+            fact_id=f"unsourced-number:{number}",
+            project_id="cover_letter",
+            resume_text=number,
+            source_text="job posting" if in_posting else "",
+            verdict=AuditVerdict.WARN if in_posting else AuditVerdict.FAIL,
+            reason=(
+                f"Number '{number}' appears only in the job posting; check that the letter does not claim it as yours."
+                if in_posting
+                else f"Unsourced number: '{number}' is not in profile, project bank, or job posting."
+            ),
+        ))
+    return entries
+
+
+# "MySQL8", "HTML5", but not the amount in "USD9001"
+_NAME_WITH_DIGITS = re.compile(r"\b(?!(?i:usd|eur|gbp|cad|aud|inr|jpy|cny|chf)\d)[^\W\d]+\d\w*")
+
+
+def _find_amounts(text: str) -> list[tuple[str, Decimal]]:
+    return claim_auditor.find_numbers(_NAME_WITH_DIGITS.sub(" ", text))
+
+
 def _is_claim_sentence(sentence: str) -> bool:
     lower = sentence.lower()
     has_claim_subject = (
@@ -425,12 +493,27 @@ def audit_cover_letter(
     job: JobPosting,
 ) -> AuditReport:
     full_text = _full_letter_text(letter)
-    violations = claim_auditor.check_text_hard_constraints(full_text, rules)
+    violations = claim_auditor.check_text_hard_constraints(full_text, rules, profile, job)
 
-    allowlist = _build_allowlist(profile, projects, job, rules)
-    unsourced = _scan_unsourced_tech(full_text, allowlist)
+    sources = _source_texts(letter, profile, projects)
+    posting = job.model_copy(update={"company": ""})
+    own_tech = _build_allowlist(profile, projects, posting.model_copy(update={"extracted_keywords": []}), rules)
+    own_tech.update(_scan_unsourced_tech(" ".join(sources), set()))
+    allowlist = own_tech | _build_allowlist(profile, projects, posting, rules)
+    company_tech = _scan_unsourced_tech(job.company, allowlist)  # "Grafana Labs" may be named, Grafana is a WARN
+    unsourced = _scan_unsourced_tech(full_text, allowlist.union(company_tech))
 
     entries: list[AuditEntry] = []
+    for term in _scan_unsourced_tech(_without_company_name(full_text, job.company), allowlist):
+        if term in company_tech:
+            entries.append(AuditEntry(
+                fact_id=f"company-only-tech:{term}",
+                project_id="cover_letter",
+                resume_text=term,
+                source_text="company name",
+                verdict=AuditVerdict.WARN,
+                reason=f"Only the company name contains '{term}'; check that the letter does not claim it as yours.",
+            ))
     for term in unsourced:
         entries.append(AuditEntry(
             fact_id=f"unsourced:{term}",
@@ -441,7 +524,19 @@ def audit_cover_letter(
             reason=f"Unsourced technology mention: '{term}' is not in profile, project bank, or job keywords.",
         ))
 
-    sources = _source_texts(letter, profile, projects)
+    entries.extend(_audit_numbers(full_text, sources, own_tech, profile, projects, job))
+    if claim_auditor.is_internship(job):
+        for sentence, verdict in claim_auditor.judge_internship_mentions(full_text, job):
+            if verdict == AuditVerdict.WARN:
+                entries.append(AuditEntry(
+                    fact_id="internship-mention",
+                    project_id="cover_letter",
+                    resume_text=sentence,
+                    source_text="job title",
+                    verdict=AuditVerdict.WARN,
+                    reason=f"Check that this means the internship you apply for, not one you have done: {sentence}",
+                ))
+
     source_tokens = [_tokens(source) for source in sources]
     capability_terms = _candidate_capability_terms(profile, projects)
     for index, sentence in enumerate(_sentences(full_text), start=1):
@@ -456,7 +551,22 @@ def audit_cover_letter(
         # advisory WARN, not a hard block. Only near-zero overlap — a sign
         # the claim isn't grounded in any real fact — hard-FAILs. Unsourced
         # technologies and forbidden phrases above still hard-FAIL regardless.
-        if score >= 0.20:
+        # A technology that is allowed only because the posting asks for it is a WARN.
+        without_company = _without_company_name(sentence, job.company)
+        borrowed = [t for t in _scan_unsourced_tech(without_company, own_tech) if t in allowlist]
+        if score >= 0.20 and borrowed:
+            entries.append(AuditEntry(
+                fact_id=f"job-only-tech-sentence-{index}",
+                project_id="cover_letter",
+                resume_text=sentence,
+                source_text="job posting",
+                verdict=AuditVerdict.WARN,
+                reason=(
+                    f"Only the job posting mentions {', '.join(sorted(borrowed))}; "
+                    "check that the letter does not claim it as yours."
+                ),
+            ))
+        elif score >= 0.20:
             entries.append(AuditEntry(
                 fact_id=f"cover-letter-sentence-{index}",
                 project_id="cover_letter",
@@ -476,6 +586,15 @@ def audit_cover_letter(
                     "Narrative sentence names a real skill/project but has diluted "
                     f"overlap ({score:.0%}); review before sending."
                 ),
+            ))
+        elif not _is_claim_sentence(without_company):
+            entries.append(AuditEntry(
+                fact_id=f"company-name-sentence-{index}",
+                project_id="cover_letter",
+                resume_text=sentence,
+                source_text="company name",
+                verdict=AuditVerdict.WARN,
+                reason="Names a technology only as the company name; check that the letter does not claim it as yours.",
             ))
         else:
             entries.append(AuditEntry(

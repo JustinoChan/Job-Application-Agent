@@ -2,12 +2,11 @@ import requests
 import pytest
 import os
 from pathlib import Path
-BASE = "https://api.example.com"
+BASE = os.environ.get("API_BASE_URL", "http://127.0.0.1:8000").rstrip("/")
 
-# Token may live in the real environment (os.environ) OR in a .env file at the
-# repo root. .env names it API_TOKEN; the environment names it H4S_TOKEN. Accept
-# either name from either source so the suite runs in both setups.
-TOKEN_NAMES = ("H4S_TOKEN", "API_TOKEN")
+# The backend's API_TOKEN, from the real environment (os.environ) or from the
+# .env file at the repo root.
+TOKEN_NAME = "API_TOKEN"
 
 
 def _load_dotenv():
@@ -34,14 +33,7 @@ def _load_dotenv():
 
 def _resolve_token():
     """Return the API token from os.environ first, then .env. None if absent."""
-    for name in TOKEN_NAMES:
-        if os.environ.get(name):
-            return os.environ[name]
-    dotenv = _load_dotenv()
-    for name in TOKEN_NAMES:
-        if dotenv.get(name):
-            return dotenv[name]
-    return None
+    return os.environ.get(TOKEN_NAME) or _load_dotenv().get(TOKEN_NAME) or None
 
 def test_heatlh_returns_200():
     assert requests.get(f"{BASE}/health").status_code == 200
@@ -60,7 +52,7 @@ def test_bad_token_returns_401():
 def auth_headers():
     token = _resolve_token()
     if not token:
-        pytest.skip("no API token in os.environ or .env (H4S_TOKEN / API_TOKEN)")
+        pytest.skip("no API token in os.environ or .env (API_TOKEN)")
     return {"Authorization": f"Bearer {token}"}
 
 def test_list_applications_returns_200(auth_headers):
@@ -121,53 +113,3 @@ def test_dashboard_stats_schema(auth_session):
         
 def test_health_body_is_ok():
     assert requests.get(f"{BASE}/health").json() == {"status": "ok"}
-
-
-# =====================================================================
-# PYTEST MECHANICS REFERENCE (for the interview)
-# =====================================================================
-#
-# 1. @pytest.mark.skipif(condition, reason="...")  -- CONDITIONAL SKIP
-#    What: before running, pytest checks the condition. If True, the test
-#          is SKIPPED (yellow 's'), not run. (@pytest.mark.skip = always.)
-#    Why:  a missing precondition should bow out cleanly (skip), not look
-#          like a real failure (error/red). Skip = "not applicable here".
-#    Use:  authed tests need H4S_TOKEN. A teammate with no token should see
-#          "skipped", not a KeyError. -> skipif(not os.environ.get("H4S_TOKEN"))
-#          Also common: skipif(sys.platform == "win32") for OS-only tests.
-#
-# 2. @pytest.mark.slow  (custom marker) + `pytest -m`  -- TAGGING / SUBSETS
-#    What: a marker is just a LABEL on a test. Changes nothing about how it
-#          runs; lets you FILTER: `pytest -m slow` (only) / `-m "not slow"`
-#          (exclude). Register the name in pytest.ini to silence warnings.
-#    Why:  big suites mix fast + expensive tests. Run fast ones constantly,
-#          slow/network ones on demand.
-#    Use:  tag live-network tests @pytest.mark.network. Daily: `-m "not
-#          network"` (instant, offline). CI/pre-push: full run. Ties to
-#          CI/CD: fast tests gate every commit, slow suite runs nightly.
-#
-# 3. @pytest.fixture(params=[...])  -- PARAMETRIZED FIXTURE
-#    What: the FIXTURE holds the value list; exposes each via request.param.
-#          EVERY test using the fixture runs once per value. Define inputs
-#          once; all consumers inherit them.
-#    Why:  when many tests should run over the SAME variant set, repeating
-#          @parametrize on each is duplication. Centralize it on the fixture.
-#    Use:  a `db` fixture with params=["sqlite","postgres","mysql"] -> every
-#          test taking `db` runs 3x, proving the suite passes on all backends.
-#    Distinction: @parametrize varies the input to ONE test; a parametrized
-#                 fixture varies a shared resource across ALL tests using it.
-#
-# 4. conftest.py  -- SHARED FIXTURES, NO IMPORTS
-#    What: a magic filename pytest auto-loads. Fixtures defined there are
-#          available to every test file in that folder/subfolders with NO
-#          import statement.
-#    Why:  once two files need the same fixture, don't copy-paste -- define
-#          it once in conftest.py and both just use it.
-#    Use:  split into test_auth.py + test_reads.py; move auth_headers /
-#          auth_session into api_tests/conftest.py -> both files find them.
-#
-# Through-line: these four are about SCALING a suite -- skip (env-graceful),
-# markers (run subsets), parametrized fixtures (shared input matrices),
-# conftest (shared setup). Basic asserts prove you CAN test; these prove you
-# can ORGANIZE a real framework ("build scalable automation frameworks").
-# =====================================================================

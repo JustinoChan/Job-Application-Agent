@@ -27,12 +27,14 @@ skills:
     - Linux
 
 constraints:
+  # Any of these phrases in a resume bullet or cover letter blocks the PDF.
+  # They match as whole words, so keep them short.
   never_claim:
-    - professional software engineering internship
-    - paid industry software engineering experience
-    - AWS production experience unless explicitly added later
-    - Kubernetes experience unless explicitly added later
-    - advanced ML research experience
+    - internship experience
+    - paid work experience
+    - AWS production
+    - Kubernetes
+    - advanced ML research
   allowed_actions:
     - reorder projects
     - emphasize relevant truthful skills

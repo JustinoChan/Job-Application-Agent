@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import {
   bulkArchive,
   deleteApplication,
+  errorText,
   getDashboardStats,
   listApplications,
   searchPostings,
@@ -41,15 +42,19 @@ export default function Dashboard() {
         setApplications(apps);
         setStats(dashboardStats);
       })
-      .catch((err) => setError(err.response?.data?.detail || err.message));
+      .catch((err) => setError(errorText(err)));
   }, [includeArchived]);
 
   useEffect(() => {
+    setError("");
     refresh();
   }, [refresh]);
 
   useEffect(() => {
-    if (!filters.search) {
+    // Keep the message of a failed first load: the table is empty because of it.
+    if (stats) setError("");
+    // The API rejects searches shorter than 2 characters.
+    if (filters.search.trim().length < 2) {
       setSearchMatches(null);
       setSearchSnippets({});
       return;
@@ -63,7 +68,7 @@ export default function Dashboard() {
       })
       .catch((err) => {
         if (cancelled) return;
-        setError(err.response?.data?.detail || err.message);
+        setError(errorText(err));
       });
     return () => {
       cancelled = true;
@@ -93,12 +98,13 @@ export default function Dashboard() {
   }, [tabFiltered, filters.minFit, filters.company, filters.location, filters.dateFrom, filters.dateTo, searchMatches]);
 
   const handleToggleStar = useCallback(async (jobId: string, starred: boolean) => {
+    setError("");
     setApplications((prev) => prev.map((a) => (a.job_id === jobId ? { ...a, starred } : a)));
     try {
       const updated = await toggleStar(jobId, starred);
       setApplications((prev) => prev.map((a) => (a.job_id === jobId ? updated : a)));
     } catch (err: any) {
-      setError(err.response?.data?.detail || err.message);
+      setError(errorText(err));
       refresh();
     }
   }, [refresh]);
@@ -107,48 +113,51 @@ export default function Dashboard() {
     const app = applications.find((a) => a.job_id === jobId);
     const label = app ? `${app.company} — ${app.role}` : jobId;
     if (!window.confirm(`Delete "${label}" and all its resumes/cover letters? This cannot be undone.`)) return;
+    setError("");
     try {
       await deleteApplication(jobId);
       setSelectedIds((prev) => { const next = new Set(prev); next.delete(jobId); return next; });
       refresh();
     } catch (err: any) {
-      setError(err.response?.data?.detail || err.message);
+      setError(errorText(err));
     }
   }, [applications, refresh]);
 
   const handleStatusChange = useCallback(async (jobId: string, status: string) => {
+    setError("");
     setApplications((prev) => prev.map((a) => (a.job_id === jobId ? { ...a, status: status as any } : a)));
     try {
       const updated = await updateStatus(jobId, status as any);
       setApplications((prev) => prev.map((a) => (a.job_id === jobId ? updated : a)));
+      setStats(await getDashboardStats());
     } catch (err: any) {
-      setError(err.response?.data?.detail || err.message);
+      setError(errorText(err));
       refresh();
     }
   }, [refresh]);
 
   const handleNotesChange = useCallback(async (jobId: string, notes: string) => {
-    const app = applications.find((a) => a.job_id === jobId);
-    if (!app) return;
+    setError("");
     setApplications((prev) => prev.map((a) => (a.job_id === jobId ? { ...a, notes } : a)));
     try {
-      const updated = await updateStatus(jobId, app.status, notes);
+      const updated = await updateStatus(jobId, undefined, notes);
       setApplications((prev) => prev.map((a) => (a.job_id === jobId ? updated : a)));
     } catch (err: any) {
-      setError(err.response?.data?.detail || err.message);
+      setError(errorText(err));
       refresh();
     }
-  }, [applications, refresh]);
+  }, [refresh]);
 
   async function handleBulkArchive() {
     if (selectedIds.size === 0) return;
+    setError("");
     setBusy(`Archiving ${selectedIds.size}...`);
     try {
       await bulkArchive(Array.from(selectedIds));
       setSelectedIds(new Set());
       refresh();
     } catch (err: any) {
-      setError(err.response?.data?.detail || err.message);
+      setError(errorText(err));
     } finally {
       setBusy("");
     }
@@ -170,9 +179,9 @@ export default function Dashboard() {
       a.date_added,
       a.date_updated,
       a.url || "",
-      (a.notes || "").replace(/"/g, '""'),
+      a.notes || "",
     ]);
-    const csv = [headers, ...rows].map((r) => r.map((c) => `"${c}"`).join(",")).join("\n");
+    const csv = [headers, ...rows].map((r) => r.map((c) => `"${c.replace(/"/g, '""')}"`).join(",")).join("\n");
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
@@ -240,7 +249,7 @@ export default function Dashboard() {
         )}
       </div>
       {error && <div className="error-banner">{error}</div>}
-      <FilterBar value={filters} onChange={setFilters} />
+      <FilterBar key={viewTab} value={filters} onChange={setFilters} />
       {filters.search && searchMatches !== null && (
         <div className="search-summary">
           {searchMatches.size === 0
@@ -297,6 +306,7 @@ export default function Dashboard() {
         <section className="workspace-panel">
           <ApplicationTable
             applications={visible}
+            resetKey={JSON.stringify([viewTab, includeArchived, filters])}
             selectedIds={selectedIds}
             onSelectionChange={setSelectedIds}
             onToggleStar={handleToggleStar}

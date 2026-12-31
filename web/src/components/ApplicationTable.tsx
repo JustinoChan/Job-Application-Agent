@@ -24,6 +24,7 @@ function levelOf(role: string): { rank: number; label: string } {
 
 interface Props {
   applications: TrackerEntry[];
+  resetKey: string;
   selectedIds: Set<string>;
   onSelectionChange: (next: Set<string>) => void;
   onToggleStar: (jobId: string, starred: boolean) => void;
@@ -59,7 +60,7 @@ const STATUS_OPTIONS: Array<{ value: TrackerEntry["status"]; label: string }> = 
 ];
 
 export default function ApplicationTable({
-  applications, selectedIds, onSelectionChange,
+  applications, resetKey, selectedIds, onSelectionChange,
   onToggleStar, onDelete, onStatusChange, onNotesChange,
 }: Props) {
   const [sortKey, setSortKey] = useState<SortKey>("fit_score");
@@ -86,10 +87,21 @@ export default function ApplicationTable({
     [sorted, pageStart],
   );
 
-  // Reset to the first page whenever the underlying set or sort changes.
-  useEffect(() => {
+  // Reset to the first page whenever the view (tab, filters) or sort changes,
+  // but not when a row is edited. Done while rendering, so that the effect
+  // below only sees the page the user gets.
+  const view = JSON.stringify([resetKey, sortKey, sortDir]);
+  const [lastView, setLastView] = useState(view);
+  if (view !== lastView) {
+    setLastView(view);
     setPage(0);
-  }, [applications, sortKey, sortDir]);
+  }
+
+  // Archive only what the user can see: drop ticked rows that left the page.
+  useEffect(() => {
+    const next = new Set(paged.filter((a) => selectedIds.has(a.job_id)).map((a) => a.job_id));
+    if (next.size !== selectedIds.size) onSelectionChange(next);
+  }, [paged]);
 
   function handleSort(key: SortKey) {
     if (key === sortKey) {
@@ -108,10 +120,10 @@ export default function ApplicationTable({
   }
 
   function toggleAll() {
-    if (selectedIds.size === sorted.length) {
+    if (selectedIds.size === paged.length) {
       onSelectionChange(new Set());
     } else {
-      onSelectionChange(new Set(sorted.map((a) => a.job_id)));
+      onSelectionChange(new Set(paged.map((a) => a.job_id)));
     }
   }
 
@@ -147,9 +159,9 @@ export default function ApplicationTable({
             <th className="col-check">
               <input
                 type="checkbox"
-                checked={selectedIds.size > 0 && selectedIds.size === sorted.length}
+                checked={selectedIds.size > 0 && selectedIds.size === paged.length}
                 onChange={toggleAll}
-                title="Select all"
+                title="Select all on this page"
               />
             </th>
             <th className="col-num">#</th>
@@ -160,7 +172,9 @@ export default function ApplicationTable({
                 onClick={() => handleSort(key)}
                 title="Click to sort"
               >
-                {label}{sortKey === key ? (sortDir === "asc" ? " ↑" : " ↓") : ""}
+                <button type="button" className="sort-btn">
+                  {label}{sortKey === key ? (sortDir === "asc" ? " ↑" : " ↓") : ""}
+                </button>
               </th>
             ))}
             <th>Ver</th>
@@ -325,6 +339,6 @@ function compare(a: TrackerEntry, b: TrackerEntry, key: SortKey, dir: SortDir): 
     case "date_updated":
       return sign * a.date_updated.localeCompare(b.date_updated);
     case "starred":
-      return sign * (Number(b.starred ?? false) - Number(a.starred ?? false));
+      return sign * (Number(a.starred ?? false) - Number(b.starred ?? false));
   }
 }

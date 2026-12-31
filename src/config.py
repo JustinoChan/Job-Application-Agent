@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 
 import yaml
+from dotenv import load_dotenv
 
 from src.models import (
     ApplicationRules,
@@ -13,6 +14,9 @@ from src.models import (
 )
 
 BASE_DIR: Path = Path(__file__).resolve().parent.parent
+
+# The CLI needs the settings too (OPENCLAW_*); real environment variables win over .env.
+load_dotenv(BASE_DIR / ".env")
 
 DATA_DIR = BASE_DIR / "data"
 JOBS_DIR = BASE_DIR / "jobs"
